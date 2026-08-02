@@ -55,6 +55,19 @@ export interface Rule {
 export interface Contract {
   version: number;
   prefix: string;
+  /**
+   * A span's status description — the free-text second argument to
+   * `SetStatus(codes.Error, ...)`.
+   *
+   * Not an attribute, so it has no home in the tables below, but it is the same
+   * leak as `exception.message` by the same mechanism: the recover middleware in
+   * `fixtures/relay-go` calls `RecordError(err)` *and* `SetStatus(codes.Error,
+   * err.Error())`, so redacting only the event still ships the payload. A single
+   * field rather than a table because there is exactly one such value on a span
+   * and only one defensible policy for it — a per-key table here would be
+   * ceremony. `derive` is not accepted: there is nothing to derive it into.
+   */
+  statusDescription: Extract<Disposition, "keep" | "drop">;
   resource: Record<string, Rule>;
   attributes: Record<string, Rule>;
   /** Instrumentation scope name -> attribute key -> rule. Narrows the defaults. */
@@ -129,6 +142,179 @@ export function urlRoute(value: AttrValue): AttrValue | undefined {
 }
 
 /**
+ * DOM xpath -> xpath with record identifiers masked out of attribute values.
+ *
+ * PRO-65's middle path, and the thing that issue calls its most valuable output.
+ * The bind: `target_xpath` is the only attribute distinguishing a click on
+ * button A from button B, so dropping it makes every interaction root hash
+ * identically and PRO-63's gate cannot tell a correct run from a wrong one. But
+ * an app whose markup reads `id="order-42"` puts a record identifier straight
+ * into canonical identity — simultaneously a leak and the exact failure that
+ * makes the gate unpassable, because the id changes every run.
+ *
+ * So: keep the structure, mask the identifiers. Only the contents of QUOTED
+ * attribute values are touched — `//*[@id="order-42"]/div[2]` becomes
+ * `//*[@id="order-{id}"]/div[2]`. Positional predicates like `[2]` are left
+ * alone because DOM position is structure, not data.
+ *
+ * Within a quoted value, masking is per hyphen/underscore-separated component
+ * against the same `ID_LIKE` set `url-route` uses, so `order-42` masks and
+ * `load-dashboard` does not. One predicate for both builtins on purpose: two
+ * notions of "looks like an id" would drift apart, and this one is already
+ * proved against Go by the shared fixtures.
+ *
+ * # The stated ceiling
+ *
+ * An app whose ids are ENTIRELY record identifiers — `id="42"` with no stable
+ * name part — masks down to `id="{id}"`, and every such button becomes
+ * indistinguishable. That is a real loss of discriminating power and it is the
+ * correct outcome: the alternative is a record id in the identity set and a gate
+ * that can never go green. PRO-74's cardinality fixture is what measures whether
+ * a given app has fallen into this case; it is a detector, not a fix.
+ */
+export function xpathMask(value: AttrValue): AttrValue | undefined {
+  if (typeof value !== "string" || value === "") return undefined;
+
+  let out = "";
+  let i = 0;
+  while (i < value.length) {
+    const ch = value[i];
+    if (ch !== '"' && ch !== "'") {
+      out += ch;
+      i++;
+      continue;
+    }
+    const end = value.indexOf(ch, i + 1);
+    if (end === -1) {
+      // Unterminated quote — malformed markup. Mask the remainder rather than
+      // emit it raw: the failure mode of guessing here is a leak.
+      return out + ch + maskAttrValue(value.slice(i + 1));
+    }
+    out += ch + maskAttrValue(value.slice(i + 1, end)) + ch;
+    i = end + 1;
+  }
+  return out;
+}
+
+/** A uuid, which is one identifier that happens to contain hyphens. */
+const UUID_ANYWHERE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+
+/**
+ * Mask the id-shaped components of one quoted attribute value.
+ *
+ * Uuids are replaced before the split, not after, and that ordering is the whole
+ * subtlety: a uuid contains hyphens, so splitting first shreds it into four
+ * separately-tested pieces and `user_<uuid>` comes out as
+ * `user_9f2c4a1b-{id}-{id}-{id}-{id}` — masked, technically, but mangled and
+ * still carrying the first group. Both implementations produced exactly that
+ * before the shared fixture caught it.
+ */
+const maskAttrValue = (value: string): string => {
+  const maskToken = (token: string) => (token !== "" && isIdLike(token) ? "{id}" : token);
+
+  let out = "";
+  let token = "";
+  for (const ch of value.replace(UUID_ANYWHERE, "{id}")) {
+    // The separator is structure and is preserved, so `order-42` becomes
+    // `order-{id}` rather than `order{id}`.
+    if (ch === "-" || ch === "_") {
+      out += maskToken(token) + ch;
+      token = "";
+      continue;
+    }
+    token += ch;
+  }
+  return out + maskToken(token);
+};
+
+/** One frame, as this builtin renders it: a name, a space, and `basename:line`. */
+const frame = (name: string, location: string): string => {
+  const slash = location.lastIndexOf("/");
+  const short = slash === -1 ? location : location.slice(slash + 1);
+  return name === "" ? short : `${name} ${short}`;
+};
+
+/**
+ * Stack trace -> bounded frame list.
+ *
+ * PRO-64 decided to keep frames and drop everything around them. Measured on
+ * the real `/api/patient` panic, the raw value is 2048 bytes over 15 frames and
+ * carries three things that are not "where did this happen": absolute build
+ * paths including our own module path, exact dependency versions, and Go's hex
+ * frame-argument words. What survives here is the function name and
+ * `basename:line`.
+ *
+ * Bounded in the same sense as `url-route` and PRO-77's `sql-table`: it
+ * recognises two frame shapes and **skips every line it does not recognise**,
+ * declining outright if that leaves nothing. It does not attempt to be a
+ * general stack parser, because the input is arbitrary text from an arbitrary
+ * runtime and guessing at it is how the message ends up back on the wire.
+ *
+ * The shapes:
+ *
+ *   Go     `pkg/path.Func(0x1, {0x2, 0x3})` on one line, then a TAB-indented
+ *          `file.go:123 +0x4f`. Both lines are required — a lone line ending in
+ *          `)` is not a frame.
+ *   V8     `    at Func (http://host/src/x.ts:12:9)`, or the same without a
+ *          function name.
+ *
+ * The tab requirement and the no-space-in-name guard are load-bearing rather
+ * than tidy. A V8 stack's first line is `Error: <message>` — the leak itself —
+ * and a message like `TypeError: cannot read x of undefined (reading 'y')` ends
+ * in `)` and would otherwise parse as a Go frame. Names have no spaces and V8
+ * indents with spaces, so both checks reject it and the message never reaches
+ * the output. There is a fixture for exactly that.
+ *
+ * Deliberately uncapped in frame count: the runtimes already truncate (Go at
+ * 2048 bytes), and a second limit here is one more number the Go implementation
+ * would have to match for no gain.
+ */
+export function stackFrames(value: AttrValue): AttrValue | undefined {
+  if (typeof value !== "string" || value === "") return undefined;
+
+  const lines = value.split("\n");
+  const frames: string[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+
+    // V8: `at NAME (LOCATION)` or `at LOCATION`, always indented.
+    const trimmed = line.trim();
+    if (trimmed.startsWith("at ")) {
+      const rest = trimmed.slice(3);
+      const open = rest.lastIndexOf(" (");
+      if (open !== -1 && rest.endsWith(")")) {
+        frames.push(frame(rest.slice(0, open), rest.slice(open + 2, rest.length - 1)));
+      } else {
+        frames.push(frame("", rest));
+      }
+      continue;
+    }
+
+    // Go: an unindented call line, then a tab-indented location. Anything that
+    // fails any of these checks is not a frame and is skipped, not guessed at.
+    if (line === "" || line.startsWith(" ") || line.startsWith("\t")) continue;
+    if (!line.endsWith(")")) continue;
+    // Last `(`, not the first: method receivers are parenthesised, so
+    // `pkg.(*T).M(0x1)` splits at the wrong place otherwise.
+    const open = line.lastIndexOf("(");
+    if (open === -1) continue;
+    const name = line.slice(0, open);
+    if (name === "" || name.includes(" ")) continue;
+    if (i + 1 >= lines.length || !lines[i + 1].startsWith("\t")) continue;
+
+    let location = lines[i + 1].trim();
+    const pc = location.indexOf(" +0x"); // program counter offset, not a location
+    if (pc !== -1) location = location.slice(0, pc);
+    frames.push(frame(name, location));
+    i++; // the location line belongs to this frame
+  }
+
+  if (frames.length === 0) return undefined;
+  return frames.join("\n");
+}
+
+/**
  * The builtins that exist. A rule named here but absent from this table is
  * reported as `unimplemented-rule` drift and its input is dropped — the safe
  * direction, since every unimplemented derive so far exists because the raw
@@ -139,6 +325,8 @@ export function urlRoute(value: AttrValue): AttrValue | undefined {
  */
 export const BUILTINS: Record<string, DeriveRule> = {
   "url-route": urlRoute,
+  "stack-frames": stackFrames,
+  "xpath-mask": xpathMask,
 };
 
 // --- drift -----------------------------------------------------------------
@@ -287,6 +475,46 @@ export const applyResource = (
   builtins: Record<string, DeriveRule> = BUILTINS,
 ): Applied => apply(contract, "resource", { attributes }, builtins);
 
+/**
+ * Apply the contract to the attributes of one span **event**.
+ *
+ * This exists because of the finding that produced PRO-64's rewrite:
+ * `exception.type` / `.message` / `.stacktrace` are attributes on an event named
+ * `exception`, never attributes on the span. `RecordError` (Go) and
+ * `recordException` (JS) both call `AddEvent` under the hood. So the redaction
+ * everyone had planned — one contract-driven `SpanProcessor` calling
+ * `applySpan` — would have run, found twelve span attributes, reported clean,
+ * and shipped 100% of the payload.
+ *
+ * Events read the **same `attributes` table** rather than getting one of their
+ * own. The key namespace is flat in OTel semconv: `exception.message` means the
+ * same thing wherever it is written, so classifying it twice would create
+ * exactly the second list this package exists to abolish. A separate entry point
+ * rather than telling callers to reach for `applySpan` because the call sites
+ * should say which one they are redacting, and because if events ever do need
+ * their own rules this is the one place that changes.
+ *
+ * Event *names* are deliberately untouched — default-deny applies to the
+ * attributes, not to the existence of the event. An `exception` event whose
+ * message was dropped still carries `exception.type` and the derived frames, and
+ * that is the point: you learn that something threw, and where.
+ */
+export const applyEvent = (
+  contract: Contract,
+  input: SpanInput,
+  builtins: Record<string, DeriveRule> = BUILTINS,
+): Applied => apply(contract, "attributes", input, builtins);
+
+/**
+ * What may reach the wire as a span's status description.
+ *
+ * Returns `""` when the contract drops it. Empty rather than absent because
+ * every runtime models the description as a plain string on the status, with no
+ * way to express "unset" separately from "empty".
+ */
+export const applyStatusDescription = (contract: Contract, description: string): string =>
+  contract.statusDescription === "keep" ? description : "";
+
 // --- run-level audit -------------------------------------------------------
 
 /**
@@ -376,6 +604,16 @@ export function validate(contract: Contract): string[] {
   }
   for (const [scope, rules] of Object.entries(contract.overrides ?? {})) {
     for (const [key, rule] of Object.entries(rules)) check("attributes", key, rule, `overrides[${scope}].`);
+  }
+
+  // There is nothing to derive a status description into, and no third state.
+  // Checked rather than assumed because the field is read by the collector
+  // generator too, and an unrecognised value there would silently generate no
+  // statement at all — a leak that looks like a passing build.
+  if (contract.statusDescription !== "keep" && contract.statusDescription !== "drop") {
+    errors.push(
+      `statusDescription: ${JSON.stringify(contract.statusDescription)} — must be "keep" or "drop"`,
+    );
   }
 
   return errors;

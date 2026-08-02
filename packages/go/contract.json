@@ -2,6 +2,8 @@
   "version": 1,
   "prefix": "weft.",
 
+  "statusDescription": "drop",
+
   "resource": {
     "service.name": {
       "disposition": "keep",
@@ -41,7 +43,13 @@
 
   "attributes": {
     "db.system.name": { "disposition": "keep", "identity": true, "status": "required" },
-    "db.namespace": { "disposition": "keep", "identity": true, "status": "required" },
+    "db.namespace": {
+      "disposition": "keep",
+      "identity": true,
+      "status": "required",
+      "issue": "PRO-65",
+      "note": "PRO-65 asked this issue to ratify or overrule rather than inherit silently. Ratified: kept, and kept in identity. It is infrastructure disclosure — a database name — not user data, so the cost of keeping it is a different order from client.address. And it is load-bearing until PRO-77: with db.query.text dropped it is one of the few attributes still discriminating query spans at all. Revisit when db.collection.name exists, at which point the identity case for it weakens considerably."
+    },
     "db.operation.name": { "disposition": "keep", "identity": true, "status": "required" },
 
     "db.collection.name": {
@@ -76,7 +84,8 @@
       "disposition": "keep",
       "identity": false,
       "status": "optional",
-      "note": "Set by otelpgx to the database role, not an end user. Excluded from identity because an app using per-tenant roles would make it high-cardinality."
+      "issue": "PRO-65",
+      "note": "Set by otelpgx to the database ROLE, not an end user — the name is misleading and is the reason this entry gets read twice. PRO-65 ratified keeping it: a role name is infrastructure disclosure, not user data. Still excluded from identity, because an app using per-tenant database roles would make it high-cardinality and the canonical form would then vary per tenant."
     },
 
     "http.request.method": { "disposition": "keep", "identity": true, "status": "required" },
@@ -157,13 +166,23 @@
       "identity": false,
       "status": "optional",
       "issue": "PRO-64",
-      "note": "Classified here so PRO-64 is a registration, not a policy decision. An allowlist cannot contain it: the message is free text assembled at the throw site and routinely interpolates whatever the code was holding."
+      "note": "The whole reason PRO-64 exists. An allowlist cannot contain it: the message is free text assembled at the throw site and routinely interpolates whatever the code was holding. Measured on fixtures/relay-go's /api/patient panic — name, SSN, DOB and diagnosis, with no sensitive attribute set on purpose. Note this key is never a SPAN attribute: RecordError/recordException write it onto an `exception` EVENT, which is why applySpan alone could never see it and why applyEvent exists."
     },
     "exception.stacktrace": {
-      "disposition": "drop",
+      "disposition": "derive",
+      "to": "weft.exception.frames",
+      "rule": "stack-frames",
       "identity": false,
       "status": "optional",
-      "note": "Carries file paths, and frame arguments on some runtimes."
+      "issue": "PRO-64",
+      "note": "PRO-64 overruled the plain drop this used to carry. Without frames you know an error's type but not where it happened, which is most of what makes \"we do not store exception messages\" a differentiator rather than a data loss. But the raw value is measurably a leak: 2048 bytes over 15 frames carrying build paths, exact dependency versions (otelhttp@v0.69.0, sdk@v1.44.0) and Go's hex frame-argument words. So it derives instead. What the parse drops: file paths (so build directories and @version suffixes go with them), argument words, and the goroutine header. What it deliberately keeps: function names and basename:line — and in Go a function name contains its package import path, so package identity survives even though versions do not. That is inherent in keeping function names at all, not an oversight."
+    },
+    "weft.exception.frames": {
+      "disposition": "keep",
+      "identity": false,
+      "status": "derived",
+      "issue": "PRO-64",
+      "note": "Derive target for exception.stacktrace. Deliberately NOT written back onto exception.stacktrace: a derive target must be a distinct key (validate() requires status \"derived\", which the input cannot also carry), and the value is no longer the runtime's stack trace, so claiming the semconv spelling for it would be a lie a UI acts on. identity:false — frames move with any edit to any file in the path, and Go's goroutine numbering is not stable across runs."
     },
 
     "weft.interaction": { "disposition": "keep", "identity": true, "status": "required" },
@@ -175,10 +194,20 @@
     },
     "target_element": { "disposition": "keep", "identity": true, "status": "required" },
     "target_xpath": {
+      "disposition": "derive",
+      "to": "weft.target_xpath",
+      "rule": "xpath-mask",
+      "identity": false,
+      "status": "required",
+      "issue": "PRO-65",
+      "note": "Was keep + identity:true, recorded in ADR-0004 as an unsettled calculated risk. PRO-65 settled it by building the middle path that ADR named and did not design: mask id-shaped components inside quoted attribute values, keep everything else. The raw xpath no longer reaches the wire, so identity moves to the target."
+    },
+    "weft.target_xpath": {
       "disposition": "keep",
       "identity": true,
-      "status": "required",
-      "note": "identity:true is a calculated risk. Without it every click hashes the same and the gate cannot tell button A from button B. But an app whose markup reads id=\"order-42\" puts a record id straight into the identity set. PRO-74's cardinality fixture is the guard: it fires N distinct interactions and watches the ratio of distinct values to distinct inputs."
+      "status": "derived",
+      "issue": "PRO-65",
+      "note": "The masked xpath, and the attribute the canonicalizer actually consumes. identity:true carries the same weight target_xpath used to: without it every click hashes the same and the gate cannot tell button A from button B. What changed is that a record id can no longer ride along — //*[@id=\"order-42\"] and //*[@id=\"order-43\"] now agree, which is both the privacy fix and the determinism fix, because that id changed every run and no golden could ever have matched it."
     },
     "weft.abandoned": {
       "disposition": "keep",

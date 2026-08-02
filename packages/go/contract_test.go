@@ -138,14 +138,24 @@ func TestSpanFixtures(t *testing.T) {
 			if table == "" {
 				table = "attributes"
 			}
+			// Event keys are audited as attributes: presence is a question about
+			// the flat key namespace, and exception.type appearing on an event is
+			// the only way it ever appears at all.
+			bucket := "attributes"
+			if table == "resource" {
+				bucket = "resource"
+			}
 			for k := range fx.Attributes {
-				seen[table][k] = true
+				seen[bucket][k] = true
 			}
 
 			var applied Applied
-			if table == "resource" {
+			switch table {
+			case "resource":
 				applied = c.ApplyResource(fx.Attributes)
-			} else {
+			case "event":
+				applied = c.ApplyEvent(fx.Scope, fx.Attributes)
+			default:
 				applied = c.ApplySpan(fx.Scope, fx.Attributes)
 			}
 

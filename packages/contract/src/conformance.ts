@@ -14,6 +14,7 @@
  * could silently canonicalize differently.
  */
 import {
+  applyEvent,
   applyResource,
   applySpan,
   auditRun,
@@ -30,8 +31,13 @@ export interface SpanFixture {
   name: string;
   why?: string;
   scope?: string;
-  /** Defaults to `attributes`. */
-  table?: "attributes" | "resource";
+  /**
+   * Defaults to `attributes`. `event` reads the same table as `attributes` —
+   * the key namespace is flat — but routes through `applyEvent`, so a fixture
+   * declares which surface it is describing and the exception cases cannot
+   * silently start passing through `applySpan`.
+   */
+  table?: "attributes" | "resource" | "event";
   attributes: Record<string, AttrValue>;
   expect: {
     wire: Record<string, AttrValue>;
@@ -142,12 +148,19 @@ export function runConformance(
   for (const fx of spanFixtures) {
     checks++;
     const table = fx.table ?? "attributes";
-    for (const k of Object.keys(fx.attributes)) seen[table].add(k);
+    // Event keys are audited as attributes: presence is a question about the
+    // flat key namespace, and `exception.type` appearing on an event is the only
+    // way it ever appears at all.
+    const bucket = table === "resource" ? "resource" : "attributes";
+    for (const k of Object.keys(fx.attributes)) seen[bucket].add(k);
 
+    const input = { scope: fx.scope, attributes: fx.attributes };
     const applied =
       table === "resource"
         ? applyResource(contract, fx.attributes, builtins)
-        : applySpan(contract, { scope: fx.scope, attributes: fx.attributes }, builtins);
+        : table === "event"
+          ? applyEvent(contract, input, builtins)
+          : applySpan(contract, input, builtins);
 
     const problems = [
       diffAttrs("    wire", applied.wire, fx.expect.wire),

@@ -59,12 +59,20 @@ type Rule struct {
 }
 
 type Contract struct {
-	Version    int                        `json:"version"`
-	Prefix     string                     `json:"prefix"`
-	Resource   map[string]Rule            `json:"resource"`
-	Attributes map[string]Rule            `json:"attributes"`
-	Overrides  map[string]map[string]Rule `json:"overrides"`
-	Ignore     []string                   `json:"ignore"`
+	Version int    `json:"version"`
+	Prefix  string `json:"prefix"`
+	// StatusDescription governs the free-text second argument to
+	// SetStatus(codes.Error, ...). Not an attribute, so it has no home in the
+	// tables below, but it is the same leak as exception.message by the same
+	// mechanism: recoverAndRecord calls RecordError(err) *and*
+	// SetStatus(codes.Error, err.Error()), so redacting only the event still
+	// ships the payload. Only "keep" or "drop" — there is nothing to derive it
+	// into.
+	StatusDescription Disposition                `json:"statusDescription"`
+	Resource          map[string]Rule            `json:"resource"`
+	Attributes        map[string]Rule            `json:"attributes"`
+	Overrides         map[string]map[string]Rule `json:"overrides"`
+	Ignore            []string                   `json:"ignore"`
 }
 
 // Load parses the embedded contract.
@@ -158,13 +166,201 @@ func URLRoute(value any) (any, bool) {
 	return out, true
 }
 
+// XPathMask masks record identifiers out of a DOM xpath's attribute values.
+//
+// PRO-65's middle path. target_xpath is the only attribute distinguishing a
+// click on button A from button B, so dropping it makes every interaction root
+// hash identically and PRO-63's gate cannot tell a correct run from a wrong one.
+// But an app whose markup reads id="order-42" puts a record identifier straight
+// into canonical identity — simultaneously a leak and the exact failure that
+// makes the gate unpassable, since the id changes every run.
+//
+// So: keep the structure, mask the identifiers. Only the contents of QUOTED
+// attribute values are touched — //*[@id="order-42"]/div[2] becomes
+// //*[@id="order-{id}"]/div[2]. Positional predicates like [2] are left alone
+// because DOM position is structure, not data.
+//
+// Within a quoted value, masking is per hyphen/underscore-separated component
+// against the same idLike set URLRoute uses, so order-42 masks and
+// load-dashboard does not. One predicate for both builtins on purpose.
+//
+// Stated ceiling: an app whose ids are ENTIRELY record identifiers — id="42"
+// with no stable name part — masks to id="{id}" and every such button becomes
+// indistinguishable. That is a real loss of discriminating power and the correct
+// outcome; the alternative is a record id in the identity set and a gate that can
+// never go green. PRO-74's cardinality fixture detects it, it does not fix it.
+func XPathMask(value any) (any, bool) {
+	s, ok := value.(string)
+	if !ok || s == "" {
+		return nil, false
+	}
+
+	var out strings.Builder
+	for i := 0; i < len(s); {
+		ch := s[i]
+		if ch != '"' && ch != '\'' {
+			out.WriteByte(ch)
+			i++
+			continue
+		}
+		end := strings.IndexByte(s[i+1:], ch)
+		if end == -1 {
+			// Unterminated quote — malformed markup. Mask the remainder rather
+			// than emit it raw: the failure mode of guessing here is a leak.
+			out.WriteByte(ch)
+			out.WriteString(maskAttrValue(s[i+1:]))
+			return out.String(), true
+		}
+		out.WriteByte(ch)
+		out.WriteString(maskAttrValue(s[i+1 : i+1+end]))
+		out.WriteByte(ch)
+		i = i + 1 + end + 1
+	}
+	return out.String(), true
+}
+
+// uuidAnywhere matches a uuid, which is one identifier that happens to contain
+// hyphens.
+var uuidAnywhere = regexp.MustCompile(`(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
+
+// maskAttrValue masks the id-shaped components of one quoted attribute value.
+//
+// Uuids are replaced before the split, not after, and that ordering is the whole
+// subtlety: a uuid contains hyphens, so splitting first shreds it into four
+// separately-tested pieces and user_<uuid> comes out as
+// user_9f2c4a1b-{id}-{id}-{id}-{id} — masked, technically, but mangled and still
+// carrying the first group. Both implementations produced exactly that before
+// the shared fixture caught it.
+func maskAttrValue(value string) string {
+	maskToken := func(token string) string {
+		if token != "" && isIDLike(token) {
+			return "{id}"
+		}
+		return token
+	}
+
+	var out strings.Builder
+	var token strings.Builder
+	for _, ch := range uuidAnywhere.ReplaceAllString(value, "{id}") {
+		// The separator is structure and is preserved, so order-42 becomes
+		// order-{id} rather than order{id}.
+		if ch == '-' || ch == '_' {
+			out.WriteString(maskToken(token.String()))
+			out.WriteRune(ch)
+			token.Reset()
+			continue
+		}
+		token.WriteRune(ch)
+	}
+	out.WriteString(maskToken(token.String()))
+	return out.String()
+}
+
+// frame renders one frame the way this builtin does: a name, a space, and
+// basename:line.
+func frame(name, location string) string {
+	if i := strings.LastIndex(location, "/"); i != -1 {
+		location = location[i+1:]
+	}
+	if name == "" {
+		return location
+	}
+	return name + " " + location
+}
+
+// StackFrames turns a stack trace into a bounded frame list.
+//
+// PRO-64 decided to keep frames and drop everything around them. Measured on the
+// real /api/patient panic, the raw value is 2048 bytes over 15 frames and carries
+// three things that are not "where did this happen": absolute build paths
+// including our own module path, exact dependency versions, and Go's hex
+// frame-argument words. What survives is the function name and basename:line.
+//
+// Bounded in the same sense as URLRoute and PRO-77's sql-table: it recognises two
+// frame shapes and skips every line it does not recognise, declining outright if
+// that leaves nothing. It is not a general stack parser — the input is arbitrary
+// text from an arbitrary runtime, and guessing at it is how the message ends up
+// back on the wire.
+//
+//	Go  `pkg/path.Func(0x1, {0x2, 0x3})`, then a TAB-indented `file.go:123 +0x4f`.
+//	    Both lines required; a lone line ending in `)` is not a frame.
+//	V8  `    at Func (http://host/src/x.ts:12:9)`, or the same with no name.
+//
+// The tab requirement and the no-space-in-name guard are load-bearing rather than
+// tidy. A V8 stack's first line is `Error: <message>` — the leak itself — and a
+// message like `TypeError: cannot read x of undefined (reading 'y')` ends in `)`
+// and would otherwise parse as a Go frame. Names have no spaces and V8 indents
+// with spaces, so both checks reject it. There is a shared fixture for exactly
+// that case.
+func StackFrames(value any) (any, bool) {
+	s, ok := value.(string)
+	if !ok || s == "" {
+		return nil, false
+	}
+
+	lines := strings.Split(s, "\n")
+	var frames []string
+
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+
+		// V8: `at NAME (LOCATION)` or `at LOCATION`, always indented.
+		if trimmed := strings.TrimSpace(line); strings.HasPrefix(trimmed, "at ") {
+			rest := trimmed[3:]
+			open := strings.LastIndex(rest, " (")
+			if open != -1 && strings.HasSuffix(rest, ")") {
+				frames = append(frames, frame(rest[:open], rest[open+2:len(rest)-1]))
+			} else {
+				frames = append(frames, frame("", rest))
+			}
+			continue
+		}
+
+		// Go: an unindented call line, then a tab-indented location. Anything
+		// failing any of these checks is not a frame and is skipped, not guessed at.
+		if line == "" || strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
+			continue
+		}
+		if !strings.HasSuffix(line, ")") {
+			continue
+		}
+		// Last `(`, not the first: method receivers are parenthesised, so
+		// pkg.(*T).M(0x1) splits at the wrong place otherwise.
+		open := strings.LastIndex(line, "(")
+		if open == -1 {
+			continue
+		}
+		name := line[:open]
+		if name == "" || strings.Contains(name, " ") {
+			continue
+		}
+		if i+1 >= len(lines) || !strings.HasPrefix(lines[i+1], "\t") {
+			continue
+		}
+
+		location := strings.TrimSpace(lines[i+1])
+		if pc := strings.Index(location, " +0x"); pc != -1 { // program counter offset
+			location = location[:pc]
+		}
+		frames = append(frames, frame(name, location))
+		i++ // the location line belongs to this frame
+	}
+
+	if len(frames) == 0 {
+		return nil, false
+	}
+	return strings.Join(frames, "\n"), true
+}
+
 // Builtins are the derive rules that exist. A rule named in the contract but
 // absent here is reported as unimplemented-rule drift and its input is dropped.
 //
 // "sql-table" is deliberately absent: it is PRO-77, and db.query.text is
 // dropped rather than leaked until it lands.
 var Builtins = map[string]DeriveRule{
-	"url-route": URLRoute,
+	"url-route":    URLRoute,
+	"stack-frames": StackFrames,
+	"xpath-mask":   XPathMask,
 }
 
 // --- drift -----------------------------------------------------------------
@@ -314,6 +510,39 @@ func (c *Contract) ApplyResource(attrs map[string]any) Applied {
 	return c.apply("resource", "", attrs, Builtins)
 }
 
+// ApplyEvent applies the contract to the attributes of one span EVENT.
+//
+// This exists because of the finding that rewrote PRO-64: exception.type,
+// exception.message and exception.stacktrace are attributes on an event named
+// "exception", never attributes on the span — RecordError calls AddEvent under
+// the hood. The redaction everyone had planned, one contract-driven SpanProcessor
+// calling ApplySpan, would have run, found twelve span attributes, reported clean,
+// and shipped 100% of the payload.
+//
+// Events read the same Attributes table rather than one of their own. The key
+// namespace is flat in OTel semconv — exception.message means the same thing
+// wherever it is written — so classifying it twice would create exactly the
+// second list this package exists to abolish. It is a distinct entry point so
+// call sites say which one they are redacting, and so that if events ever do
+// need their own rules, this is the one place that changes.
+//
+// Event names are deliberately untouched: default-deny applies to the attributes,
+// not to the existence of the event. An exception event whose message was dropped
+// still carries exception.type and the derived frames, which is the point.
+func (c *Contract) ApplyEvent(scope string, attrs map[string]any) Applied {
+	return c.apply("attributes", scope, attrs, Builtins)
+}
+
+// ApplyStatusDescription returns what may reach the wire as a span's status
+// description. Empty rather than absent because every runtime models the
+// description as a plain string, with no way to express "unset" separately.
+func (c *Contract) ApplyStatusDescription(description string) string {
+	if c.StatusDescription == Keep {
+		return description
+	}
+	return ""
+}
+
 // --- run-level audit -------------------------------------------------------
 
 // AuditRun checks presence across a whole run. Presence is never judgeable from
@@ -423,6 +652,15 @@ func (c *Contract) Validate() []string {
 		for _, k := range keys {
 			check("attributes", k, c.Overrides[scope][k], "overrides["+scope+"].")
 		}
+	}
+
+	// There is nothing to derive a status description into, and no third state.
+	// Checked rather than assumed because the collector generator reads this field
+	// too, and an unrecognised value there would silently emit no statement at
+	// all — a leak that looks like a passing build.
+	if c.StatusDescription != Keep && c.StatusDescription != Drop {
+		errs = append(errs, fmt.Sprintf(
+			"statusDescription: %q — must be \"keep\" or \"drop\"", c.StatusDescription))
 	}
 
 	return errs

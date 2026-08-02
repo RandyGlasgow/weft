@@ -8,9 +8,9 @@ Three tiers, and which tier a thing belongs to is the whole point:
 
     packages/         Tier 1 — shipped product (Apache 2.0)
       browser         Interaction-scoped tracing SDK (TypeScript)
-      go              Handler and database instrumentation (Go)
+      go              Span contract + contract-enforcing TracerProvider (Go)
       node            Server-side Node instrumentation (not started)
-      contract        contract.json + conformance suite (not started)
+      contract        contract.json + conformance suite
 
     fixtures/         Tier 2 — the test bench; never shipped, no product code
       web             React app that generates realistic interaction fan-outs
@@ -18,7 +18,7 @@ Three tiers, and which tier a thing belongs to is the whole point:
       relay-node      Node hop for the polyglot chain (not started)
       db              Schema and idempotent seed
 
-    harness/          Tier 3 — determinism and conformance driver (not started)
+    harness/          Tier 3 — determinism and conformance driver
 
     ee/               Enterprise-licensed source
     infra/local-stack Runnable environment
@@ -60,6 +60,29 @@ purpose.
 There is no build step for the TypeScript packages yet — `main` resolves to
 source and Vite compiles it. The near-term goal is determinism, not
 distribution.
+
+    make test        90+ checks, no Docker
+    make test-e2e    drives a real browser and the live stack
+    make layers      tier boundaries
+
+## We do not store exception messages
+
+By default, `exception.message` never leaves the process, and neither does the
+error string a recover-middleware passes to `SetStatus`. You keep
+`exception.type` and a bounded frame list — enough to know what threw and
+where — without the record the code happened to be holding when it did.
+
+This is not an allowlist feature, and an allowlist cannot do it: `exception.message`
+is free text assembled at the throw site, so the field passes the list while its
+contents are unbounded. `fixtures/relay-go` has a `/api/patient` route that
+panics while formatting a synthetic patient record, precisely so this is
+demonstrable rather than asserted.
+
+Every attribute is default-deny against `packages/contract/contract.json`, and
+it is enforced in three places independently — the Go SDK, the browser SDK, and
+the collector — so a service running our SDK without our collector is still
+safe, and a service running our collector without our SDK is too. See
+[ADR-0005](docs/adr/0005-the-exception-surface-is-not-span-attributes.md).
 
 ## Licensing
 

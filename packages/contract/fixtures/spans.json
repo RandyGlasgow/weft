@@ -15,15 +15,44 @@
         "weft.interaction": true,
         "event_type": "click",
         "target_element": "BUTTON",
-        "target_xpath": "//*[@id=\"load-dashboard\"]",
+        "weft.target_xpath": "//*[@id=\"load-dashboard\"]",
         "page.route": "/"
       },
       "identity": {
         "weft.interaction": true,
         "event_type": "click",
         "target_element": "BUTTON",
-        "target_xpath": "//*[@id=\"load-dashboard\"]",
+        "weft.target_xpath": "//*[@id=\"load-dashboard\"]",
         "page.route": "/"
+      },
+      "drift": []
+    }
+  },
+  {
+    "name": "interaction root — a record id in the markup",
+    "why": "The same click against an app whose ids carry record identifiers. PRO-65's argument in one fixture: the raw xpath never reaches the wire, and the masked form is what enters identity — so two users clicking 'their' order produce the same canonical form. Before this, that id was simultaneously a leak and a guarantee no golden forest could ever match.",
+    "scope": "@weft/browser",
+    "attributes": {
+      "weft.interaction": true,
+      "event_type": "click",
+      "target_element": "BUTTON",
+      "target_xpath": "//*[@id=\"order-42\"]/span[1]",
+      "url.full": "http://localhost:5173/orders/42"
+    },
+    "expect": {
+      "wire": {
+        "weft.interaction": true,
+        "event_type": "click",
+        "target_element": "BUTTON",
+        "weft.target_xpath": "//*[@id=\"order-{id}\"]/span[1]",
+        "page.route": "/orders/{id}"
+      },
+      "identity": {
+        "weft.interaction": true,
+        "event_type": "click",
+        "target_element": "BUTTON",
+        "weft.target_xpath": "//*[@id=\"order-{id}\"]/span[1]",
+        "page.route": "/orders/{id}"
       },
       "drift": []
     }
@@ -215,6 +244,41 @@
       "wire": { "db.system.name": "postgresql" },
       "identity": { "db.system.name": "postgresql" },
       "drift": [{ "kind": "unknown", "key": "db.response.returned_rows" }]
+    }
+  },
+  {
+    "name": "exception event — the span PRO-64 exists for",
+    "table": "event",
+    "why": "Captured off fixtures/relay-go's /api/patient panic. Note the table: these are attributes on an EVENT named `exception`, and the span carrying them has twelve span attributes, none of them exception.*. A SpanProcessor calling applySpan — which is what PRO-64 and PRO-65 both originally described — sees this fixture's attributes not at all, reports clean, and ships every byte of the payload. That is why applyEvent exists.",
+    "scope": "go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp",
+    "attributes": {
+      "exception.type": "*errors.errorString",
+      "exception.message": "panic: failed to render report for patient {ID:1 Name:Jane Q. Testpatient SSN:000-00-1234 DOB:1970-01-01 Diagnosis:hypertension}",
+      "exception.stacktrace": "goroutine 59 [running]:\nmain.main.recoverAndRecord.func3.1()\n\tgithub.com/protoworx/weft/fixtures/relay-go/boom.go:51 +0x128\npanic({0x7b9760?, 0x4000033e20?})\n\truntime/panic.go:783 +0x120\nmain.(*app).patientReport(0xa81fb8?, {0xa89a80?, 0x4000103578?}, 0x29b68?)\n\tgithub.com/protoworx/weft/fixtures/relay-go/boom.go:38 +0x5c"
+    },
+    "expect": {
+      "wire": {
+        "exception.type": "*errors.errorString",
+        "weft.exception.frames": "main.main.recoverAndRecord.func3.1 boom.go:51\npanic panic.go:783\nmain.(*app).patientReport boom.go:38"
+      },
+      "identity": {},
+      "drift": []
+    }
+  },
+  {
+    "name": "exception event — a message the parser must not rescue",
+    "table": "event",
+    "why": "The other direction. exception.message is dropped outright, so the only path by which the payload could still reach the wire is the stacktrace derive mis-parsing something. Here the stacktrace field holds the message text rather than a trace — a shape a truncating runtime really can produce — and the builtin declines rather than passing it through. Nothing survives but the type.",
+    "scope": "@opentelemetry/instrumentation-fetch",
+    "attributes": {
+      "exception.type": "TypeError",
+      "exception.message": "SSN 000-00-1234 is not a valid identifier",
+      "exception.stacktrace": "SSN 000-00-1234 is not a valid identifier"
+    },
+    "expect": {
+      "wire": { "exception.type": "TypeError" },
+      "identity": {},
+      "drift": [{ "kind": "derive-declined", "key": "exception.stacktrace" }]
     }
   },
   {

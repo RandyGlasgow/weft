@@ -55,10 +55,43 @@ keyed by instrumentation scope — the root derives `page.route`, a fetch
 span derives `http.route`. A click is not an HTTP request and has no
 route, so giving it one would put a lie on the span.
 
-`target_xpath` is identity-bearing, and that is a calculated risk rather
-than a settled question: without it every click hashes the same, but an
-app whose markup reads `id="order-42"` puts a record id into canonical
-identity. PRO-74's cardinality fixture is the guard.
+`target_xpath` **no longer reaches the wire**. PRO-65 settled what ADR-0004
+recorded as an open calculated risk: it derives to `weft.target_xpath`,
+which masks id-shaped components inside quoted attribute values and
+leaves structure alone, so `//*[@id="order-42"]` becomes
+`//*[@id="order-{id}"]`. Identity moved to the derived key with it.
+
+That was one fix for two problems. The record id was a leak, and it was
+also a guarantee that no golden forest could ever match a rerun, because
+the id changed every time. The ceiling is stated: an app whose ids are
+*entirely* record identifiers masks to `id="{id}"` and every such button
+becomes indistinguishable. PRO-74's cardinality fixture measures whether
+an app has fallen into that case — it detects, it does not fix.
+
+## The exception surface
+
+`exception.type`, `exception.message` and `exception.stacktrace` are not
+span attributes. `RecordError` (Go) and `recordException` (JS) both call
+`AddEvent`, so they are attributes on an **event** named `exception`.
+That distinction is the whole of PRO-64: redaction that projects
+`span.attributes` never sees them. See ADR-0005.
+
+| attribute | disposition | why |
+| --- | --- | --- |
+| `exception.type` | keep | You still get to know that something threw, and what. |
+| `exception.message` | **drop** | Free text assembled at the throw site, routinely interpolating whatever the code was holding. An allowlist cannot contain it: the field is on the list, the contents are unbounded. |
+| `exception.stacktrace` | derive → `weft.exception.frames` | Frames say *where*, which is most of the value. The raw value also carries build paths, dependency versions and Go's hex argument words. |
+
+`weft.exception.frames` keeps function names and `basename:line`. In Go a
+function name contains its package import path, so package identity
+survives even though versions do not — that is inherent in keeping
+function names at all, not an oversight.
+
+The span **status description** is dropped for the same reason as the
+message: it is the free-text second argument to `SetStatus(codes.Error, …)`,
+and the common recover-middleware pattern passes `err.Error()` straight
+into it. It is not an attribute, so the contract carries it as a single
+top-level `statusDescription` field.
 
 `weft.interaction` is absent from a normally completed interaction's children —
 only the root carries it, and exactly one span per interaction should.
