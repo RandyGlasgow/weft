@@ -24,6 +24,9 @@ services:
     command: ["--config=/etc/collector.yaml"]
     volumes:
       - ./collector.yaml:/etc/collector.yaml:ro
+      # Raw span sink the harness reads. Bind-mounted to the host so a test
+      # process outside Docker can tail it without exec'ing into the container.
+      - ./sink:/sink
     ports:
       - "4317:4317"
       - "4318:4318"

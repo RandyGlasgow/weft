@@ -23,6 +23,9 @@ import { W3CTraceContextPropagator } from "@opentelemetry/core";
 import { registerInstrumentations } from "@opentelemetry/instrumentation";
 import { FetchInstrumentation } from "@opentelemetry/instrumentation-fetch";
 import { UserInteractionInstrumentation } from "@opentelemetry/instrumentation-user-interaction";
+import { InFlightSpanTracker, registerTeardownHandlers } from "./teardown";
+
+export { ATTR_ABANDONED, ATTR_TRUNCATED } from "./teardown";
 
 export interface TracingOptions {
   /**
@@ -67,11 +70,18 @@ export interface TracingHandle {
  * instrumentation entirely.
  */
 export function initTracing(options: TracingOptions): TracingHandle {
+  // Tracks started-but-unended spans so teardown can close them rather than
+  // lose them. Registered BEFORE the batch processor so that when it ends a
+  // span at teardown, the batch processor's onEnd still runs and the span
+  // reaches the buffer in time for the same flush.
+  const inFlight = new InFlightSpanTracker();
+
   const provider = new WebTracerProvider({
     resource: resourceFromAttributes({
       [ATTR_SERVICE_NAME]: options.serviceName,
     }),
     spanProcessors: [
+      inFlight,
       new BatchSpanProcessor(new OTLPTraceExporter({ url: options.otlpUrl })),
     ],
   });
@@ -99,24 +109,14 @@ export function initTracing(options: TracingOptions): TracingHandle {
     ],
   });
 
-  // --- Flush on teardown --------------------------------------------------
-  // BatchSpanProcessor buffers spans (~5s default). A page that unloads right
-  // after an interaction — a click that navigates, or a short-lived SPA view —
-  // loses its still-buffered spans, so the interaction shows up with the
-  // browser half missing and the backend spans stranded as roots.
+  // --- Teardown -----------------------------------------------------------
+  // Product, not a test affordance: this fires on the real teardown of a real
+  // user's page. The fixture-only forced flush is a different thing and lives
+  // in the fixture.
   //
-  // This is product, not a test affordance: it fires on the real teardown of a
-  // real user's page. The fixture-only forced flush is a different thing and
-  // lives in the fixture.
-  //
-  // `pagehide` alone is not enough — mobile Safari frequently never fires it,
-  // and the flush is not awaited, so a slow span still in flight is dropped.
-  // PRO-61 replaces this with `visibilitychange → hidden` as the primary
-  // signal plus a sendBeacon unload path; it is kept as-is here so the
-  // extraction changes no behaviour.
-  window.addEventListener("pagehide", () => {
-    void provider.forceFlush();
-  });
+  // See teardown.ts for why flushing alone was never enough: the spans that go
+  // missing are the ones that had not ended yet, and no flush can export those.
+  registerTeardownHandlers(provider, inFlight);
 
   return {
     forceFlush: () => provider.forceFlush(),

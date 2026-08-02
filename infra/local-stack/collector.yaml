@@ -20,9 +20,24 @@ exporters:
     tls:
       insecure: true
 
+  # Raw span sink for the harness. Jaeger is a UI with an indexing delay, so
+  # asserting against it injects false non-determinism into the measurement
+  # instrument itself — the harness must read spans, not a search index.
+  file:
+    path: /sink/spans.jsonl
+
 service:
   pipelines:
+    # Human-facing path, unchanged: batched into Jaeger for browsing.
     traces:
       receivers: [otlp]
       processors: [batch]
       exporters: [otlp/jaeger]
+
+    # Machine-facing path for the harness. No batch processor — batching adds
+    # exactly the timing variance the harness exists to measure, and a test that
+    # waits out a batch window is a test that flakes.
+    traces/sink:
+      receivers: [otlp]
+      processors: []
+      exporters: [file]

@@ -1,4 +1,4 @@
-.PHONY: dev down logs test lint layers tidy
+.PHONY: dev down logs test test-e2e lint layers tidy
 
 COMPOSE := docker compose -f infra/local-stack/docker-compose.yml
 
@@ -21,6 +21,12 @@ logs:
 test:
 	@for m in $(GO_MODULES); do (cd $$m && go test ./...) || exit 1; done
 	pnpm -r test
+
+# End-to-end, and therefore NOT part of `test`: it drives a real browser against
+# a running stack and reads the collector's span sink. Bring the stack up first
+# with `make dev`.
+test-e2e:
+	pnpm --filter @weft/harness test:e2e
 
 lint:
 	@for m in $(GO_MODULES); do (cd $$m && go vet ./...) || exit 1; done
