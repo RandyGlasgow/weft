@@ -93,3 +93,8 @@ span per listener invocation, so one click yields one trace per registered
 click listener. Both facts are properties of the SDK we ship, and they are in
 direct tension inside one library. PRO-62 owns resolving it; no decision is
 recorded here yet.
+
+**Resolved in [ADR-0003](0003-the-interaction-root-is-ours.md) (PRO-62):** the
+two requirements live at different layers, so the SDK takes both — the dedup at
+the listener layer, the async propagation at the zone layer — and the
+interaction root becomes ours rather than the library's.
