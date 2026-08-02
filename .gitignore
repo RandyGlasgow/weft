@@ -10,3 +10,6 @@ __debug_bin*
 
 # `go build` in a fixture drops a binary named after its directory.
 fixtures/relay-go/relay-go
+
+# Raw span sink written by the collector's file exporter. Run output, not source.
+infra/local-stack/sink/
