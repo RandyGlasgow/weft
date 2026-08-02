@@ -104,3 +104,11 @@ the moment the last branch's body drains, roughly 300 ms before its span exists.
 On a warm stack it currently wins; that is luck, not correctness. This is the
 "when has the UI settled" question, which belongs to PRO-62 and PRO-74 — it is
 not a teardown problem and was deliberately left out of PRO-61.
+
+**Answered in [ADR-0003](0003-the-interaction-root-is-ours.md) (PRO-62):** the
+SDK now closes an interaction root on subtree quiescence and exposes
+`onInteractionEnd`, which fires strictly later than anything the DOM can report.
+The harness waits on that instead of on UI text. ADR-0003 also records why
+quiescent interactions must be settled *before* the force-end path here runs:
+otherwise a finished interaction still inside its settle window is marked
+`weft.abandoned`, which is this ADR's false positive one level up.

@@ -197,6 +197,12 @@ export interface Flushable {
   forceFlush(): Promise<void>;
 }
 
+/** What `registerTeardownHandlers` needs from the interaction tracker. */
+export interface Settleable {
+  /** Close interactions that are already finished and merely awaiting quiescence. */
+  settleQuiescent(): void;
+}
+
 /**
  * Wire the teardown signals.
  *
@@ -224,6 +230,7 @@ export interface Flushable {
 export function registerTeardownHandlers(
   provider: Flushable,
   tracker: InFlightSpanTracker,
+  interactions: Settleable,
 ): void {
   let terminated = false;
 
@@ -248,8 +255,19 @@ export function registerTeardownHandlers(
     if (terminated) return;
     terminated = true;
 
-    // Order matters: end the open spans FIRST so they land in the batch buffer
-    // and go out in the same flush, rather than a flush later that never comes.
+    // Order matters twice over.
+    //
+    // Interactions first: one that finished a moment ago is still open, only
+    // because it is inside its settle window. Left to the force-end path below
+    // it would be marked `weft.abandoned` — an abandonment that did not happen,
+    // the exact false positive this file's two-marker split exists to prevent.
+    // Closing it here ends it at its real end time and unmarked. Interactions
+    // with requests genuinely in flight are deliberately NOT settled here; they
+    // fall through and are marked, because they really were abandoned.
+    interactions.settleQuiescent();
+
+    // Then the open spans, BEFORE the flush, so they land in the batch buffer
+    // and go out in the same flush rather than a flush later that never comes.
     tracker.endAllAsAbandoned();
     flush();
   });

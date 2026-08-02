@@ -1,4 +1,4 @@
-.PHONY: dev down logs test test-e2e lint layers tidy
+.PHONY: dev dev-fresh down logs test test-e2e lint layers tidy
 
 COMPOSE := docker compose -f infra/local-stack/docker-compose.yml
 
@@ -10,7 +10,21 @@ GO_MODULES := packages/go fixtures/relay-go
 dev:
 	$(COMPOSE) up --build
 
+# `dev` on a stack that was only stopped — Ctrl-C, a reboot, a killed terminal —
+# restarts the SAME postgres container, and the entrypoint skips initdb whenever
+# the data directory is non-empty. So `fixtures/db` does NOT re-apply, and an
+# edited schema or seed is silently ignored. Use this when you have touched
+# fixtures/db, or when the data has drifted and you want the seeded shape back.
+#
+# Sub-makes rather than prerequisites, so the order holds under `make -j`.
+dev-fresh:
+	$(MAKE) down
+	$(MAKE) dev
+
 # -v drops the Postgres volume, so fixtures/db is re-applied on the next `dev`.
+# The volume is anonymous and declared by the postgres image rather than by
+# docker-compose.yml, which is exactly why it is easy to miss: nothing in this
+# repo mentions it, and `docker compose down` without -v leaves it behind.
 # --remove-orphans clears containers left behind by renamed services.
 down:
 	$(COMPOSE) down -v --remove-orphans

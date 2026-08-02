@@ -9,8 +9,15 @@ services:
     # Schema and seed are a fixture, not infra: they decide the shape of the
     # trace under assertion. The image runs *.sql here in lexical order against
     # a fresh data directory, before it accepts TCP connections — so relay-go
-    # cannot observe a half-seeded database. No volume is declared, so every
-    # `make dev` starts clean and re-runs them.
+    # cannot observe a half-seeded database.
+    #
+    # "Against a fresh data directory" is the catch, and this file declares no
+    # volume for one — but the postgres image declares `VOLUME
+    # /var/lib/postgresql/data` itself, so PGDATA lives in an anonymous volume
+    # that outlives a stop/start. A `make dev` on a merely stopped stack reuses
+    # it, the entrypoint skips initdb because the directory is populated, and an
+    # edited schema is silently ignored. `make dev-fresh` (or `make down`, which
+    # passes -v) is what actually discards it.
     volumes:
       - ../../fixtures/db:/docker-entrypoint-initdb.d:ro
 

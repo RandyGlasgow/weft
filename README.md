@@ -52,6 +52,11 @@ fixture consuming the SDK *is* the integration test.
 
 Jaeger UI at http://localhost:16686
 
+Use `make dev-fresh` after editing `fixtures/db` — a plain `make dev` on a
+merely stopped stack reuses the existing Postgres data directory and skips the
+seed scripts silently. `make down` tears everything down and is destructive on
+purpose.
+
 There is no build step for the TypeScript packages yet — `main` resolves to
 source and Vite compiles it. The near-term goal is determinism, not
 distribution.

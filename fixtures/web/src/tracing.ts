@@ -5,9 +5,11 @@
 //
 // Everything product lives in @weft/browser. What is left in this file is
 // test-bench affordance only, by the rule that decides the tier: it changes
-// the expected output, so it is a fixture. Two things qualify — the clock-skew
-// knob and the forced-flush hook — and neither may leak into the SDK.
+// the expected output, so it is a fixture. Three things qualify — the clock-skew
+// knob, the forced-flush hook, and the settled-interactions log — and none may
+// leak into the SDK.
 import { initTracing } from "@weft/browser";
+import type { InteractionEnd } from "@weft/browser";
 
 // --- Clock skew (fixture) -------------------------------------------------
 // The browser clock is the end user's device clock; the server's is not. That
@@ -51,5 +53,21 @@ const tracing = initTracing({
 // that exposes this exposes a hook only a test bench should ever call.
 (window as unknown as { __flushTraces?: () => Promise<void> }).__flushTraces =
   () => tracing.forceFlush();
+
+// --- Settled interactions (fixture) ---------------------------------------
+// The harness used to decide an interaction was over by watching for the
+// "Fan-out completed" text, then flush. That is a race, and PRO-61 measured it:
+// the UI says done at the response, but instrumentation-fetch does not end the
+// last span for another 300 ms, so the flush went out before the span existed.
+//
+// `onInteractionEnd` is the SDK capability that answers the question properly —
+// it fires when the trace has actually gone quiet, which is strictly later than
+// anything the DOM can tell you. Recording the results in a global is the
+// fixture half: a global is an invocation surface the SDK must never install
+// itself (ADR-0001), and the array is only interesting to a test bench.
+const settled: InteractionEnd[] = [];
+tracing.onInteractionEnd((interaction) => settled.push(interaction));
+(window as unknown as { __weftSettled?: () => InteractionEnd[] }).__weftSettled =
+  () => settled;
 
 export {};
