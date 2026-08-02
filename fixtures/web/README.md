@@ -13,6 +13,29 @@ build step: the package resolves to TypeScript source and Vite compiles it.
 here and the backend, you get two valid-looking traces instead of one broken
 one. That is much harder to notice than an outright error.
 
+## Two buttons
+
+| button | id | what it exercises |
+| --- | --- | --- |
+| Load Dashboard | `#load-dashboard` | one click → three concurrent fetches: the grouping problem |
+| Trigger a Failure | `#trigger-failure` | one click → one request to a handler that panics: the redaction problem |
+
+The harness drives `#load-dashboard` (and `h1`, for a click that starts no
+request). `#trigger-failure` is a **manual** affordance — added so the exception
+path can be looked at in Jaeger by clicking, rather than only by `curl`.
+
+It hits `/api/patient`, which panics in `fixtures/relay-go/boom.go` while
+formatting a synthetic patient record. The client gets `{"error":"internal
+error"}` and the span gets the panic, which is the entire shape of the leak:
+nobody logged PHI, the error path did it for them. With the span contract
+enforced the resulting `exception` event carries `exception.type` and a bounded
+`weft.exception.frames`, and no message — you learn what threw and where without
+the record it was holding. See ADR-0005.
+
+Automated coverage for that is `harness/redaction.test.mjs`, which drives the
+same route without a browser; the button adds nothing the tests need, only
+something a person can see.
+
 ## What `src/tracing.ts` still holds
 
 Only test-bench affordance. The SDK bootstrap moved to `packages/browser` in
