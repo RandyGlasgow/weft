@@ -10,8 +10,19 @@ interaction root and its relationship to child requests.
 Pick a prefix and keep it. Changing it later invalidates every stored
 trace.
 
-This is a document, not a package. It only becomes shared code if
-something needs to import the names at runtime.
+**This is no longer only a document.** That trigger fired in PRO-73:
+`packages/contract/contract.json` now classifies every attribute below,
+and three runtimes read it. This page explains *what the attributes
+mean*; the contract decides *what happens to them*, and the two must
+agree — an attribute documented here and unclassified there is silently
+dropped once PRO-65 turns default-deny on.
+
+Each attribute carries two independent fields, because "may this reach
+the wire" and "is this part of canonical identity" are different
+questions — see
+[ADR-0004](adr/0004-privacy-and-determinism-are-different-questions.md).
+`packages/browser/src/attributes.ts` is the browser SDK's emitted
+surface, and its conformance test fails if any of it is unclassified.
 
 ## The prefix is `weft.`
 
@@ -36,6 +47,18 @@ The root also carries `event_type`, `target_element`, `target_xpath` and
 `@opentelemetry/instrumentation-user-interaction` spelled them. We no longer
 use that package (ADR-0003), and keeping its names is deliberate: nothing
 downstream should have to know that the root changed hands.
+
+`url.full` is the one key whose meaning depends on which span carries it:
+on the interaction root it is the **page** the user was on, on a fetch
+span it is the request URL. The contract resolves that with an override
+keyed by instrumentation scope — the root derives `page.route`, a fetch
+span derives `http.route`. A click is not an HTTP request and has no
+route, so giving it one would put a lie on the span.
+
+`target_xpath` is identity-bearing, and that is a calculated risk rather
+than a settled question: without it every click hashes the same, but an
+app whose markup reads `id="order-42"` puts a record id into canonical
+identity. PRO-74's cardinality fixture is the guard.
 
 `weft.interaction` is absent from a normally completed interaction's children —
 only the root carries it, and exactly one span per interaction should.

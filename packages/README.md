@@ -10,10 +10,17 @@ script.
 | package    | status                                                  |
 | ---------- | ------------------------------------------------------- |
 | `browser`  | real — `initTracing`, consumed by `fixtures/web`         |
-| `go`       | doc stub — real logic still lives in `fixtures/relay-go` |
+| `go`       | contract reader only; instrumentation still in `fixtures/relay-go` |
 | `node`     | not started                                             |
-| `contract` | not started                                             |
+| `contract` | real — `contract.json` + conformance fixtures (PRO-73)  |
 
 No build step yet. Packages resolve `main` straight to TypeScript source and
 Vite compiles it; publishing is deferred until there is something worth
-publishing. The near-term goal is determinism, not distribution.
+publishing. The near-term goal is determinism, not distribution. Node strips
+types natively, so the `.mjs` test runners import `.ts` sources directly and the
+no-build-gate property survives.
+
+`contract` is the odd one: every other package is a runtime, and it is a
+document three runtimes read. `go` embeds a **copy** of it, because `//go:embed`
+cannot reach outside its own module — `make contract-sync`, enforced by a test
+that fails while the two differ.

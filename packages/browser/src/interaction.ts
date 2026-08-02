@@ -53,32 +53,24 @@ import type {
   Span as SdkSpan,
   SpanProcessor,
 } from "@opentelemetry/sdk-trace-base";
+// Names and their rationale live in ./attributes, which imports nothing.
+import {
+  ATTR_INTERACTION,
+  ATTR_UNSETTLED,
+  ATTR_EVENT_TYPE,
+  ATTR_TARGET_ELEMENT,
+  ATTR_TARGET_XPATH,
+  ATTR_URL_FULL,
+} from "./attributes";
 
-/**
- * Marks the root of a logical interaction.
- *
- * Absence of a parent already implies "root", but only within a complete trace.
- * Anything reading a slice of a span stream — the harness sink, a downstream
- * processor — sees parentless spans that are merely spans whose parent has not
- * arrived. A positive marker is the difference between "this is an interaction"
- * and "I have not received the parent yet".
- */
-export const ATTR_INTERACTION = "weft.interaction";
-
-/**
- * Marks an interaction that hit the duration cap instead of going quiet.
- *
- * Its end time is the cap, not a measurement — so its duration is a floor, and
- * the spans it contains are whatever had happened by then. Without this a capped
- * root is indistinguishable from one that genuinely took that long.
- */
-export const ATTR_UNSETTLED = "weft.interaction.unsettled";
-
-/** Attribute names as `instrumentation-user-interaction` emits them. */
-const ATTR_EVENT_TYPE = "event_type";
-const ATTR_TARGET_ELEMENT = "target_element";
-const ATTR_TARGET_XPATH = "target_xpath";
-const ATTR_URL_FULL = "url.full";
+export {
+  ATTR_INTERACTION,
+  ATTR_UNSETTLED,
+  ATTR_EVENT_TYPE,
+  ATTR_TARGET_ELEMENT,
+  ATTR_TARGET_XPATH,
+  ATTR_URL_FULL,
+};
 
 /**
  * How long a trace must have no open spans before its root is closed.
