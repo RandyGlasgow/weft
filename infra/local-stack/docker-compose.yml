@@ -1,0 +1,58 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: dev
+      POSTGRES_DB: demo
+    ports:
+      - "5432:5432"
+    # Schema and seed are a fixture, not infra: they decide the shape of the
+    # trace under assertion. The image runs *.sql here in lexical order against
+    # a fresh data directory, before it accepts TCP connections — so relay-go
+    # cannot observe a half-seeded database. No volume is declared, so every
+    # `make dev` starts clean and re-runs them.
+    volumes:
+      - ../../fixtures/db:/docker-entrypoint-initdb.d:ro
+
+  jaeger:
+    image: jaegertracing/jaeger:latest
+    ports:
+      - "16686:16686"
+
+  collector:
+    image: otel/opentelemetry-collector-contrib:latest
+    command: ["--config=/etc/collector.yaml"]
+    volumes:
+      - ./collector.yaml:/etc/collector.yaml:ro
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+    depends_on:
+      - jaeger
+
+  relay-go:
+    build:
+      context: ../../fixtures/relay-go
+    ports:
+      - "8080:8080"
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: collector:4317
+      DATABASE_URL: postgres://postgres:dev@postgres:5432/demo?sslmode=disable
+      PORT: "8080"
+    depends_on:
+      - postgres
+      - collector
+
+  web:
+    # Repo root, because fixtures/web resolves @weft/browser through the pnpm
+    # workspace. See fixtures/web/Dockerfile.
+    build:
+      context: ../..
+      dockerfile: fixtures/web/Dockerfile
+    ports:
+      - "5173:5173"
+    environment:
+      VITE_OTLP_URL: http://localhost:4318/v1/traces
+      VITE_API_URL: http://localhost:8080
+    depends_on:
+      - relay-go

@@ -1,0 +1,12 @@
+node_modules/
+dist/
+build/
+*.log
+.env
+.env.local
+.DS_Store
+coverage/
+__debug_bin*
+
+# `go build` in a fixture drops a binary named after its directory.
+fixtures/relay-go/relay-go

@@ -1,0 +1,9 @@
+packages:
+  - "packages/*"
+  - "fixtures/*"
+  - "harness"
+
+# Globs, not an explicit list: a directory without a package.json is skipped,
+# so the not-started members (packages/node, packages/contract,
+# fixtures/relay-node, harness) join the workspace the moment they acquire a
+# manifest, and not one commit sooner.

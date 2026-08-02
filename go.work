@@ -1,0 +1,10 @@
+go 1.25.0
+
+use (
+	./fixtures/relay-go
+	./packages/go
+)
+
+// Add a module here when it exists, not before. The workspace is for local
+// development only — every container build sets GOWORK=off and builds its
+// module in isolation.

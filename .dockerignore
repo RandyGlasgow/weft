@@ -1,0 +1,15 @@
+# The web fixture builds from the repo root (it needs the pnpm workspace to
+# resolve @weft/browser), so this file governs what the daemon can see. The
+# Dockerfiles COPY explicitly; this only keeps junk out of the context.
+
+# Host node_modules is a pnpm symlink farm pointing at a store that does not
+# exist in the container. Copying it over an in-container install breaks module
+# resolution (e.g. vite/bin/vite.js not found). Always install fresh.
+**/node_modules
+**/dist
+**/build
+**/.env
+**/.env.local
+.git
+*.log
+.DS_Store
