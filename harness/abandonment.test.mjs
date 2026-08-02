@@ -29,11 +29,26 @@ const ABANDON_MS = 200;
 
 const ATTR_ABANDONED = "weft.abandoned";
 const ATTR_TRUNCATED = "weft.truncated";
-/** Stable semconv. NOT `http.url` — that is the old name and matches nothing here. */
-const ATTR_URL = "url.full";
 /**
- * What distinguishes a fetch span from an interaction span. `url.full` does not:
- * the `click` spans carry it too, set to the page's own URL.
+ * The route, not the URL.
+ *
+ * This used to read `url.full`. Since PRO-64/65 turned contract enforcement on,
+ * the raw URL never leaves the browser — `url.full` derives to `http.route` on a
+ * fetch span (and to `page.route` on an interaction root, which is why this
+ * file, which only looks at fetch spans, needs just the one). The value is
+ * already a path with identifiers masked, so there is nothing left to parse out
+ * of it with `new URL()`.
+ *
+ * Note the sink this reads is deliberately NOT redacted by the collector — see
+ * the `traces/sink` pipeline in collector.yaml. So what shows up here is what
+ * the SDK itself emitted, which is exactly the point: if the browser's
+ * redaction regressed, this file would see a raw `url.full` and the assertions
+ * below would fail rather than being quietly covered for.
+ */
+const ATTR_ROUTE = "http.route";
+/**
+ * What distinguishes a fetch span from an interaction span. The route does not:
+ * the `click` spans carry a route too, `page.route`, set from the page's own URL.
  */
 const ATTR_METHOD = "http.request.method";
 const ATTR_STATUS = "http.response.status_code";
@@ -116,9 +131,8 @@ await browser.close();
 const spans = await readSink(sinkOffset);
 const browserSpans = spans.filter((s) => s.service === "web");
 const fetchSpans = browserSpans.filter((s) => isFetch(s));
-const byPath = (p) =>
-  fetchSpans.find((s) => new URL(attrs(s)[ATTR_URL]).pathname === p);
-const paths = fetchSpans.map((s) => new URL(attrs(s)[ATTR_URL]).pathname);
+const byPath = (p) => fetchSpans.find((s) => attrs(s)[ATTR_ROUTE] === p);
+const paths = fetchSpans.map((s) => attrs(s)[ATTR_ROUTE]);
 
 console.log(`\nabandoned ${ABANDON_MS}ms after click; in flight at abandon: ${inFlightAtAbandon}`);
 console.log(`sink: ${spans.length} spans total, ${browserSpans.length} from the browser\n`);

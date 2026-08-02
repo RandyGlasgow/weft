@@ -26,6 +26,9 @@ import { registerInstrumentations } from "@opentelemetry/instrumentation";
 import { FetchInstrumentation } from "@opentelemetry/instrumentation-fetch";
 import { InFlightSpanTracker, registerTeardownHandlers } from "./teardown";
 import { InteractionTracker, instrumentUserInteractions } from "./interaction";
+import { RedactingSpanExporter, type DriftListener } from "./redact";
+import contractJson from "@weft/contract/contract.json" with { type: "json" };
+import { validate, type Contract } from "@weft/contract";
 import type {
   InteractionEnd,
   InteractionEndListener,
@@ -52,6 +55,14 @@ export {
   ATTR_URL_FULL,
 } from "./interaction";
 export type { InteractionEnd, InteractionEndListener, InteractionOptions };
+
+/**
+ * Exported so a consumer with its own exporter or its own pipeline can still get
+ * the contract applied. `initTracing` wires it for you; this is for anyone who
+ * is not using `initTracing`.
+ */
+export { RedactingSpanExporter, defaultDriftListener } from "./redact";
+export type { DriftListener } from "./redact";
 
 /**
  * Every attribute this package writes.
@@ -110,6 +121,17 @@ export interface TracingOptions {
    * open. Defaults are `["click"]`, a 500 ms quiet period, and a 30 s ceiling.
    */
   interaction?: InteractionOptions;
+
+  /**
+   * Called when the span contract drops or rewrites something.
+   *
+   * Redaction is on by default and cannot be turned off from here — a privacy
+   * default with an off switch in the constructor is not a default. What this
+   * gives you is visibility: an unclassified attribute is dropped, and this is
+   * how you find out rather than discovering it as missing data later. Defaults
+   * to reporting each distinct drift once through OTel's `diag`.
+   */
+  onContractDrift?: DriftListener;
 }
 
 export interface TracingHandle {
@@ -153,6 +175,15 @@ export function initTracing(options: TracingOptions): TracingHandle {
   // but the starts and ends of the spans in its trace.
   const interactions = new InteractionTracker(options.interaction);
 
+  // The span contract, enforced on the way out. Validated rather than trusted:
+  // a contract violating its own invariants redacts in ways that look like
+  // instrumentation bugs, and `identity implies not dropped` fails silently.
+  const contract = contractJson as Contract;
+  const contractErrors = validate(contract);
+  if (contractErrors.length > 0) {
+    throw new Error(`@weft/contract is invalid: ${contractErrors.join("; ")}`);
+  }
+
   const provider = new WebTracerProvider({
     resource: resourceFromAttributes({
       [ATTR_SERVICE_NAME]: options.serviceName,
@@ -160,7 +191,17 @@ export function initTracing(options: TracingOptions): TracingHandle {
     spanProcessors: [
       inFlight,
       interactions,
-      new BatchSpanProcessor(new OTLPTraceExporter({ url: options.otlpUrl })),
+      // Redaction wraps the EXPORTER, not a processor in this list. The two
+      // processors above read spans to decide when an interaction has settled;
+      // they must see the real span. Only what leaves the page is redacted, and
+      // it is the last thing to touch a span. See redact.ts.
+      new BatchSpanProcessor(
+        new RedactingSpanExporter(
+          new OTLPTraceExporter({ url: options.otlpUrl }),
+          contract,
+          options.onContractDrift,
+        ),
+      ),
     ],
   });
 

@@ -23,6 +23,11 @@ WORKDIR /repo
 # layer. pnpm needs the workspace file at install time, not just at run time.
 COPY pnpm-workspace.yaml pnpm-lock.yaml package.json ./
 COPY packages/browser/package.json packages/browser/
+# packages/contract too, since PRO-64: packages/browser imports it to redact
+# spans on the way out. `--filter ...@weft/fixture-web` resolves the dependency
+# graph from these manifests, so a package missing here is unresolvable even
+# though it is listed as a workspace dependency.
+COPY packages/contract/package.json packages/contract/
 COPY fixtures/web/package.json fixtures/web/
 
 # `...` selects the fixture plus everything it depends on, so the rest of the
@@ -31,7 +36,10 @@ RUN pnpm install --filter @weft/fixture-web...
 
 # Sources. packages/browser comes along because the workspace link is a symlink
 # into it and Vite compiles its TypeScript directly — there is no build step.
+# packages/contract likewise, and it brings contract.json, which is imported as
+# JSON rather than bundled from a build artifact — one file, three runtimes.
 COPY packages/browser packages/browser
+COPY packages/contract packages/contract
 COPY fixtures/web fixtures/web
 
 WORKDIR /repo/fixtures/web

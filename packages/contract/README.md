@@ -86,7 +86,15 @@ other is exactly the drift this file exists to stop.
 | rule | status | |
 | --- | --- | --- |
 | `url-route` | implemented | URL or path → low-cardinality route |
+| `stack-frames` | implemented | `exception.stacktrace` → `weft.exception.frames` |
+| `xpath-mask` | implemented | `target_xpath` → `weft.target_xpath` |
 | `sql-table` | **PRO-77** | `db.query.text` → `db.collection.name` |
+
+Every builtin is **bounded**: it recognises what it recognises and declines the
+rest, rather than guessing. `stack-frames` skips any line that is not
+unambiguously a frame and declines outright if that leaves nothing — the input
+is arbitrary text from an arbitrary runtime, and guessing at it is how an
+exception message ends up back on the wire.
 
 A rule named in the contract but not implemented is reported as
 `unimplemented-rule` drift and its input is **dropped** — the safe direction,
@@ -110,6 +118,17 @@ Four runners, each checking the half it implements:
 | `packages/go/contract_test.go` | wire, from a genuinely independent Go implementation |
 | `harness/identity.test.mjs` | that the identity projection absorbs legitimate variation and preserves real variation |
 
+A fixture's `table` says which surface it describes — `attributes` (the default),
+`resource`, or `event`. The `event` fixtures are the exception cases, and they
+route through `applyEvent` so they cannot silently start passing through
+`applySpan` and go green for the wrong reason.
+
+Two further runners prove the contract is *wired in*, which is a different claim:
+`packages/browser/redact.test.mjs` (no stack needed) and
+`harness/redaction.test.mjs` (`make test-e2e`, drives the real panic and asserts
+the sink). PRO-73 is the cautionary tale — a complete, tested transform that
+redacted nothing, because nothing registered it.
+
 If the reference runner passes and one of the others fails, the contract is fine
 and that SDK has drifted. That is the whole diagnostic value of running one
 fixture set through more than one runtime — and why the Go implementation is
@@ -117,18 +136,59 @@ written rather than translated.
 
 All four need no Docker and no browser; they run in `make test`.
 
+## Three surfaces, one table
+
+A span says things in more than one place, and only one of them is
+`span.attributes`.
+
+| entry point | applies to | why it is separate |
+| --- | --- | --- |
+| `applySpan` | span attributes | |
+| `applyEvent` | one span **event**'s attributes | `exception.*` live here, not on the span |
+| `applyResource` | resource attributes | no scope, so no overrides |
+| `applyStatusDescription` | the span status description | not an attribute at all |
+
+`applyEvent` reads the **same `attributes` table** as `applySpan`. The key
+namespace is flat in OTel semconv, so classifying `exception.message` twice would
+create exactly the second list this package exists to abolish.
+
+It exists because of the finding that rewrote PRO-64: `RecordError` (Go) and
+`recordException` (JS) both call `AddEvent`, so the payload is on an **event**.
+A processor projecting `span.attributes` through `applySpan` sees twelve
+attributes, none of them `exception.*`, reports clean, and ships all of it.
+See [ADR-0005](../../docs/adr/0005-the-exception-surface-is-not-span-attributes.md).
+
+`statusDescription` is a single top-level `keep` | `drop` field rather than a
+table: there is one such value per span and one defensible policy for it.
+
 ## Editing the contract
 
-`packages/go/contract.json` is a **copy**: `//go:embed` cannot reach outside its
-own module. Run `make contract-sync` after editing. You do not have to remember —
-`TestContractCopyMatchesSource` fails until the two match.
+Two copies are generated from this file, and neither can rot silently:
 
-## Not wired in
+```
+make contract-sync    # packages/go/contract.json  (//go:embed cannot reach out of its module)
+make collector-sync   # the generated block in infra/local-stack/collector.yaml
+```
 
-Nothing here is registered as a SpanProcessor and emitted spans are unchanged.
-PRO-73 ships the mechanism; PRO-65 turns default-deny on, PRO-64 drops
-`exception.message`, PRO-77 implements `sql-table`. Each is a registration rather
-than a policy decision, because the classification already lives here.
+You do not have to remember either. `TestContractCopyMatchesSource` fails until
+the Go copy matches, and `make test` runs
+`scripts/gen-collector-config.mjs --check`, which fails until the collector block
+matches *and* verifies the processor is actually referenced by a pipeline — a
+defined-but-unwired processor is valid config that redacts nothing.
 
-Downstream, collector redaction policy should be generated from this file rather
-than hand-maintained alongside it.
+## Where it is enforced
+
+Enforced everywhere, by a different mechanism in each place. The mechanism is
+forced by each SDK rather than chosen; ADR-0005 has the detail.
+
+| where | seam | covers |
+| --- | --- | --- |
+| `packages/go` | wraps the trace **API** (`WrapTracerProvider`) | spans, events, links, status |
+| `packages/browser` | wraps the **exporter** (`RedactingSpanExporter`) | spans, events, links, status |
+| the collector | generated OTTL `keep_keys` | spans, events, status, **resource** |
+
+The collector is **drop-only**: OTTL can delete an attribute but cannot run a
+derive builtin, so derived values arrive already computed and raw derive inputs
+are deleted rather than transformed. Resource attributes are enforced only there,
+because in Go the resource is attached to the SDK provider and never passes
+through the API wrapper.

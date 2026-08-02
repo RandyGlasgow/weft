@@ -89,6 +89,24 @@ check(
   "query strings do not move identity",
 );
 
+// PRO-65's xpath-mask, from the identity side, and the reason that issue called
+// this its most valuable output. Two users clicking "their" order used to
+// produce two different canonical forms — so the markup's record id was not just
+// a leak, it was a guarantee that no golden forest could ever match a rerun.
+// Masking fixes both at once.
+const click = (xpath) => ({
+  "weft.interaction": true,
+  event_type: "click",
+  target_element: "BUTTON",
+  target_xpath: xpath,
+  "url.full": "http://app/",
+});
+check(
+  identityOf(WEFT, click('//*[@id="order-42"]/span[1]')) ===
+    identityOf(WEFT, click('//*[@id="order-43"]/span[1]')),
+  "record ids in markup do not move identity",
+);
+
 console.log("\nreal variation MUST move identity\n");
 
 check(
@@ -111,11 +129,17 @@ check(
   "an abandoned span is distinguishable from a completed one",
 );
 
-// Clicking button A is not clicking button B.
+// Clicking button A is not clicking button B. The other half of the masking
+// trade: structure and stable names survive, so the gate keeps the discriminating
+// power it exists for. Only id-shaped components are absorbed.
 check(
-  identityOf(WEFT, { "weft.interaction": true, event_type: "click", target_element: "BUTTON", target_xpath: '//*[@id="a"]', "url.full": "http://app/" }) !==
-    identityOf(WEFT, { "weft.interaction": true, event_type: "click", target_element: "BUTTON", target_xpath: '//*[@id="b"]', "url.full": "http://app/" }),
+  identityOf(WEFT, click('//*[@id="a"]')) !== identityOf(WEFT, click('//*[@id="b"]')),
   "different click targets are distinguishable",
+);
+check(
+  identityOf(WEFT, click('//*[@id="order-42"]/span[1]')) !==
+    identityOf(WEFT, click('//*[@id="invoice-42"]/span[1]')),
+  "masking absorbs the id and keeps the name — order is not invoice",
 );
 
 // The scope override, from the identity side: the interaction root's url.full

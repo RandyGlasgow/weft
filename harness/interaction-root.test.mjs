@@ -31,7 +31,20 @@ const ATTR_UNSETTLED = "weft.interaction.unsettled";
 const ATTR_ABANDONED = "weft.abandoned";
 const ATTR_TRUNCATED = "weft.truncated";
 const ATTR_METHOD = "http.request.method";
-const ATTR_URL = "url.full";
+/**
+ * The route, not the URL. Since PRO-64/65 turned contract enforcement on, the
+ * raw `url.full` never leaves the browser: on a fetch span it derives to
+ * `http.route`, and on an interaction root to `page.route` — a click is not an
+ * HTTP request, so the root gets a page rather than a route. The values are
+ * already masked paths, so there is nothing left to parse with `new URL()`.
+ */
+const ATTR_ROUTE = "http.route";
+const ATTR_PAGE = "page.route";
+/**
+ * The masked xpath. `target_xpath` is now a derive input and never reaches the
+ * wire; `weft.target_xpath` is what the canonicalizer consumes. PRO-65.
+ */
+const ATTR_XPATH = "weft.target_xpath";
 
 /** Well inside the fan-out: the fast branches take ~30 ms, the slow one ~520 ms. */
 const ABANDON_MS = 200;
@@ -121,7 +134,7 @@ const isInteraction = (s) => attrs(s)[ATTR_INTERACTION] === true;
 const isFetch = (s) => attrs(s)[ATTR_METHOD] !== undefined;
 const nanos = (s) => Number(s.endTimeUnixNano) - Number(s.startTimeUnixNano);
 const ms = (s) => nanos(s) / 1e6;
-const pathOf = (s) => new URL(attrs(s)[ATTR_URL]).pathname;
+const pathOf = (s) => attrs(s)[ATTR_ROUTE] ?? attrs(s)[ATTR_PAGE];
 
 /**
  * Drive one page session and return the spans it produced.
@@ -184,8 +197,13 @@ if (root) {
   check(a.event_type === "click", "root carries event_type=click");
   check(a.target_element === "BUTTON", "root carries the clicked element", `saw ${a.target_element}`);
   check(
-    typeof a.target_xpath === "string" && a.target_xpath.includes("load-dashboard"),
-    "root carries the clicked element's xpath",
+    typeof a[ATTR_XPATH] === "string" && a[ATTR_XPATH].includes("load-dashboard"),
+    "root carries the clicked element's masked xpath",
+    `saw ${a[ATTR_XPATH]}`,
+  );
+  check(
+    a.target_xpath === undefined,
+    "and NOT the raw target_xpath — it is a derive input and must not reach the wire",
     `saw ${a.target_xpath}`,
   );
   check(!root.parentSpanId, "root has no parent");

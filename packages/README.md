@@ -9,10 +9,16 @@ script.
 
 | package    | status                                                  |
 | ---------- | ------------------------------------------------------- |
-| `browser`  | real — `initTracing`, consumed by `fixtures/web`         |
-| `go`       | contract reader only; instrumentation still in `fixtures/relay-go` |
+| `browser`  | real — `initTracing` + `RedactingSpanExporter`, consumed by `fixtures/web` |
+| `go`       | real — contract reader + `WrapTracerProvider` (PRO-64); handler/db instrumentation still in `fixtures/relay-go` |
 | `node`     | not started                                             |
 | `contract` | real — `contract.json` + conformance fixtures (PRO-73)  |
+
+`go` stopped being contract-reader-only in PRO-64. It gained the OpenTelemetry
+**API** as a dependency — deliberately not the SDK, so the wrapper composes with
+any `TracerProvider` and its tests run against a fake with no SDK import. If that
+test file ever needs `go.opentelemetry.io/otel/sdk` to compile, the package has
+grown a dependency it was designed not to have.
 
 No build step yet. Packages resolve `main` straight to TypeScript source and
 Vite compiles it; publishing is deferred until there is something worth

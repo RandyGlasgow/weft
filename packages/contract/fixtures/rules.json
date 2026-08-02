@@ -45,5 +45,89 @@
 
       { "in": "", "out": null, "why": "declines; input dropped" }
     ]
+  },
+  {
+    "rule": "stack-frames",
+    "why": "PRO-64 kept frames and dropped everything around them, so this builtin is the only thing standing between a stack trace and the wire. The first case is the real trace captured off fixtures/relay-go's /api/patient panic, trimmed to four frames — every transformation it has to perform appears in it at least once. `out: null` means the builtin declined and the input is dropped.",
+    "cases": [
+      {
+        "in": "goroutine 59 [running]:\ngo.opentelemetry.io/otel/sdk/trace.recordStackTrace(...)\n\tgo.opentelemetry.io/otel/sdk@v1.44.0/trace/span.go:668\nmain.main.recoverAndRecord.func3.1()\n\tgithub.com/protoworx/weft/fixtures/relay-go/boom.go:51 +0x128\npanic({0x7b9760?, 0x4000033e20?})\n\truntime/panic.go:783 +0x120\nmain.(*app).patientReport(0xa81fb8?, {0xa89a80?, 0x4000103578?}, 0x29b68?)\n\tgithub.com/protoworx/weft/fixtures/relay-go/boom.go:38 +0x5c",
+        "out": "go.opentelemetry.io/otel/sdk/trace.recordStackTrace span.go:668\nmain.main.recoverAndRecord.func3.1 boom.go:51\npanic panic.go:783\nmain.(*app).patientReport boom.go:38",
+        "why": "the measured trace. Drops the goroutine header, the module path github.com/protoworx/weft/..., the dependency versions sdk@v1.44.0 and the hex argument words — and keeps every function name and file:line. `main.(*app).patientReport` is why the split is on the LAST paren: the first one is a method receiver."
+      },
+      {
+        "in": "TypeError: cannot read properties of undefined (reading 'ssn')\n    at parse (http://localhost:5173/src/report.ts:42:11)\n    at http://localhost:5173/src/main.ts:8:3",
+        "out": "parse report.ts:42:11\nmain.ts:8:3",
+        "why": "THE trap case, and the reason for both guards. The message line is unindented and ends in `)`, so it looks exactly like a Go frame — and it is the leak. The no-space-in-name check rejects it, and so does the tab requirement, since V8 indents with spaces. A V8 frame with no function name keeps just the location."
+      },
+      {
+        "in": "Error: boom\n    at http://h/a.js:1:1",
+        "out": "a.js:1:1",
+        "why": "an ordinary message line ends in no paren at all and is simply skipped"
+      },
+      {
+        "in": "panic: failed for patient (SSN 000-00-1234)\n\tcaused by: timeout\nmain.foo()\n\tmain.go:10 +0x1",
+        "out": "main.foo main.go:10",
+        "why": "isolates the no-space-in-name guard, and exists because deleting that guard passed every other case in this file. Here the message line ends in `)` AND is followed by a tab-indented line, so the tab requirement does not save us — only the space check does. Without it the output leads with `panic: failed for patient  caused by: timeout` and the SSN is on the wire."
+      },
+      {
+        "in": "main.foo()",
+        "out": null,
+        "why": "a call line with no location line after it is not a frame. Nothing recognised, so the builtin declines and the raw input is dropped rather than half-parsed."
+      },
+      {
+        "in": "failed to render report for patient {Name:Jane Q. Testpatient SSN:000-00-1234}",
+        "out": null,
+        "why": "free text is not a stack trace. Declining is the whole safety property: the builtin never passes through anything it did not positively recognise as a frame."
+      },
+      { "in": "", "out": null, "why": "declines; input dropped" }
+    ]
+  },
+  {
+    "rule": "xpath-mask",
+    "why": "PRO-65's middle path. These cases are the whole argument: an xpath has to stay discriminating enough to tell button A from button B, and stop carrying record identifiers that are both a leak and a guarantee the determinism gate can never go green.",
+    "cases": [
+      {
+        "in": "//*[@id=\"order-42\"]",
+        "out": "//*[@id=\"order-{id}\"]",
+        "why": "the case PRO-65 names. The stable half survives, the record id does not."
+      },
+      {
+        "in": "//*[@id=\"load-dashboard\"]",
+        "out": "//*[@id=\"load-dashboard\"]",
+        "why": "nothing id-shaped, so nothing is touched — over-masking costs discriminating power"
+      },
+      {
+        "in": "//*[@id=\"a\"]/div[2]/button[1]",
+        "out": "//*[@id=\"a\"]/div[2]/button[1]",
+        "why": "positional predicates are DOM structure, not data, and are outside quotes anyway"
+      },
+      {
+        "in": "//*[@id=\"42\"]",
+        "out": "//*[@id=\"{id}\"]",
+        "why": "the stated ceiling: an id that is ENTIRELY a record identifier masks to nothing distinguishing, and every such button collapses together. Correct, and lossy, and the reason PRO-74 needs a cardinality fixture."
+      },
+      {
+        "in": "//*[@id=\"user_9f2c4a1b-1111-4222-8333-444455556666\"]",
+        "out": "//*[@id=\"user_{id}\"]",
+        "why": "uuid component, split on the underscore"
+      },
+      {
+        "in": "//*[@data-test='checkout-3']/span",
+        "out": "//*[@data-test='checkout-{id}']/span",
+        "why": "single quotes too — instrumentation does not promise one or the other"
+      },
+      {
+        "in": "//div[@class=\"row\"][@id=\"order-7\"]",
+        "out": "//div[@class=\"row\"][@id=\"order-{id}\"]",
+        "why": "two quoted values on one step; masking one must not disturb the other"
+      },
+      {
+        "in": "//*[@id=\"deadbeefcafe1234\"]/i",
+        "out": "//*[@id=\"{id}\"]/i",
+        "why": "long hex, same predicate url-route uses — one notion of id-shaped, not two"
+      },
+      { "in": "", "out": null, "why": "declines; input dropped" }
+    ]
   }
 ]

@@ -7,7 +7,7 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "test": "node contract.test.mjs",
+    "test": "node contract.test.mjs && node redact.test.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

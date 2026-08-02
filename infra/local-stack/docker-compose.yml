@@ -41,8 +41,11 @@ services:
       - jaeger
 
   relay-go:
+    # Repo root, because relay-go resolves @weft's Go contract package through a
+    # `replace` pointing at ../../packages/go. See fixtures/relay-go/Dockerfile.
     build:
-      context: ../../fixtures/relay-go
+      context: ../..
+      dockerfile: fixtures/relay-go/Dockerfile
     ports:
       - "8080:8080"
     environment:

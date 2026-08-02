@@ -1,4 +1,4 @@
-.PHONY: dev dev-fresh down logs test test-e2e lint layers tidy contract-sync
+.PHONY: dev dev-fresh down logs test test-e2e lint layers tidy contract-sync collector-sync
 
 COMPOSE := docker compose -f infra/local-stack/docker-compose.yml
 
@@ -35,6 +35,7 @@ logs:
 test:
 	@for m in $(GO_MODULES); do (cd $$m && go test ./...) || exit 1; done
 	pnpm -r test
+	node scripts/gen-collector-config.mjs --check
 
 # End-to-end, and therefore NOT part of `test`: it drives a real browser against
 # a running stack and reads the collector's span sink. Bring the stack up first
@@ -53,6 +54,14 @@ lint:
 # test` tells you, and the copy cannot rot silently.
 contract-sync:
 	cp packages/contract/contract.json packages/go/contract.json
+
+# The collector enforces the same contract, as a generated OTTL block in
+# collector.yaml — per packages/contract/README.md, redaction policy is generated
+# from the contract rather than hand-maintained alongside it. Run this after
+# editing the contract; `make test` fails while the two disagree, so the block
+# cannot rot silently any more than packages/go/contract.json can.
+collector-sync:
+	node scripts/gen-collector-config.mjs
 
 # Tier boundaries: nothing imports ee/, packages/ never imports the test bench.
 layers:
