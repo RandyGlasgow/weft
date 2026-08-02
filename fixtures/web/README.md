@@ -13,17 +13,20 @@ build step: the package resolves to TypeScript source and Vite compiles it.
 here and the backend, you get two valid-looking traces instead of one broken
 one. That is much harder to notice than an outright error.
 
-## What still lives here that shouldn't
+## What `src/tracing.ts` still holds
 
-`src/tracing.ts` is the entire working browser SDK. PRO-72 extracts it into
-`packages/browser` and splits the two flush behaviours that currently sit side
-by side in this file:
+Only test-bench affordance. The SDK bootstrap moved to `packages/browser` in
+PRO-72; what stayed did so by the tier rule — it changes expected output, so it
+is a fixture:
 
-- **teardown flush** (`pagehide` → `forceFlush`) is product — a page that
-  unloads mid-interaction otherwise loses its browser half.
-- **forced flush** (`window.__flushTraces`) is fixture — a test hook so the
-  harness need not wait out the batch delay.
+- **forced flush** (`window.__flushTraces`) — a test hook so the harness need
+  not wait out the batch delay. Built on the `forceFlush()` the SDK handle
+  exposes; the *global* is the fixture part.
+- **clock skew** (`?skewMs=`) — so skew is a thing the harness can inject, since
+  a local single-host stack shares one clock and makes "timestamps look fine" a
+  false all-clear. Applied before `initTracing` so the patched clocks are live
+  for the first span.
 
-The clock-skew knob (`?skewMs=`) is fixture too: it exists so skew is a thing
-the harness can inject, since a local single-host stack shares one clock and
-makes "timestamps look fine" a false all-clear.
+The **teardown flush** (`pagehide` → `forceFlush`) went the other way: it fires
+on a real user's page unload, so it is product and ships in `@weft/browser`.
+PRO-61 is where it gets fixed.

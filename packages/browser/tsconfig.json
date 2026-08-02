@@ -1,0 +1,27 @@
+{
+  // Standalone typecheck for the package. fixtures/web would typecheck this
+  // source anyway by following the workspace import, but that only proves it
+  // compiles under the fixture's settings — including Vite's ambient types.
+  // Checking it alone is what catches an accidental dependency on the
+  // consumer's build environment (`import.meta.env`, JSX, a bundler-only
+  // global) before it reaches someone else's app.
+  "compilerOptions": {
+    "target": "ES2020",
+    "useDefineForClassFields": true,
+    "lib": ["ES2020", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "skipLibCheck": true,
+
+    "moduleResolution": "Bundler",
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "moduleDetection": "force",
+    "noEmit": true,
+
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true
+  },
+  "include": ["src"]
+}

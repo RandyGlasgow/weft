@@ -22,7 +22,7 @@ Three tiers, and which tier a thing belongs to is the whole point:
 
     ee/               Enterprise-licensed source
     infra/local-stack Runnable environment
-    docs/             Documentation and span attribute conventions
+    docs/             Documentation, ADRs, and span attribute conventions
 
 Shipped applications go in `apps/`. Nothing qualifies yet, so the directory
 does not exist — an empty directory does not survive a clone and is an
