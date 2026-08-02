@@ -37,6 +37,10 @@ importers:
         version: 6.4.3
 
   harness:
+    dependencies:
+      '@weft/contract':
+        specifier: workspace:*
+        version: link:../packages/contract
     devDependencies:
       playwright:
         specifier: 1.62.1
@@ -74,6 +78,15 @@ importers:
       '@opentelemetry/semantic-conventions':
         specifier: 1.43.0
         version: 1.43.0
+      '@weft/contract':
+        specifier: workspace:*
+        version: link:../contract
+    devDependencies:
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+
+  packages/contract:
     devDependencies:
       typescript:
         specifier: 5.9.3

@@ -1,0 +1,241 @@
+[
+  {
+    "name": "interaction root — url.full means the page, not a request",
+    "why": "The scope override. A click is not an HTTP request, so this derives page.route rather than http.route; deriving the latter would put an http.route on a span that never made an HTTP call.",
+    "scope": "@weft/browser",
+    "attributes": {
+      "weft.interaction": true,
+      "event_type": "click",
+      "target_element": "BUTTON",
+      "target_xpath": "//*[@id=\"load-dashboard\"]",
+      "url.full": "http://localhost:5173/"
+    },
+    "expect": {
+      "wire": {
+        "weft.interaction": true,
+        "event_type": "click",
+        "target_element": "BUTTON",
+        "target_xpath": "//*[@id=\"load-dashboard\"]",
+        "page.route": "/"
+      },
+      "identity": {
+        "weft.interaction": true,
+        "event_type": "click",
+        "target_element": "BUTTON",
+        "target_xpath": "//*[@id=\"load-dashboard\"]",
+        "page.route": "/"
+      },
+      "drift": []
+    }
+  },
+  {
+    "name": "browser fetch span — same key, no override, http.route",
+    "why": "The other half of the collision: identical attribute key, different scope, different destination.",
+    "scope": "@opentelemetry/instrumentation-fetch",
+    "attributes": {
+      "http.request.method": "GET",
+      "url.full": "http://localhost:8080/api/orders",
+      "http.response.status_code": "200",
+      "server.address": "localhost",
+      "server.port": "8080"
+    },
+    "expect": {
+      "wire": {
+        "http.request.method": "GET",
+        "http.route": "/api/orders",
+        "http.response.status_code": "200",
+        "server.address": "localhost",
+        "server.port": "8080"
+      },
+      "identity": {
+        "http.request.method": "GET",
+        "http.route": "/api/orders",
+        "http.response.status_code": "200"
+      },
+      "drift": []
+    }
+  },
+  {
+    "name": "backend server span — two IPs, a user agent and an ephemeral port dropped",
+    "why": "url.path reaches the same http.route as the browser's url.full, so both sides of a trace canonicalize on one route attribute. server.address stays on the wire but out of identity: the same shape must compare equal in dev and in production.",
+    "scope": "go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp",
+    "attributes": {
+      "server.address": "localhost",
+      "http.request.method": "GET",
+      "url.scheme": "http",
+      "server.port": "8080",
+      "network.peer.address": "192.168.65.1",
+      "network.peer.port": "16677",
+      "user_agent.original": "curl/8.7.1",
+      "client.address": "192.168.65.1",
+      "url.path": "/api/orders",
+      "network.protocol.version": "1.1",
+      "http.response.body.size": "456",
+      "http.response.status_code": "200"
+    },
+    "expect": {
+      "wire": {
+        "server.address": "localhost",
+        "http.request.method": "GET",
+        "url.scheme": "http",
+        "server.port": "8080",
+        "http.route": "/api/orders",
+        "network.protocol.version": "1.1",
+        "http.response.body.size": "456",
+        "http.response.status_code": "200"
+      },
+      "identity": {
+        "http.request.method": "GET",
+        "http.route": "/api/orders",
+        "http.response.status_code": "200"
+      },
+      "drift": []
+    }
+  },
+  {
+    "name": "query span — raw SQL dropped, and the gap is reported",
+    "why": "db.query.text is the worst leak on the board and the only input to db.collection.name. Until PRO-77 implements the sql-table builtin the input is dropped rather than leaked, and the run reports unimplemented-rule. pgx.rows_affected ships but is not identity: it encodes the seed data.",
+    "scope": "github.com/exaring/otelpgx",
+    "attributes": {
+      "db.system.name": "postgresql",
+      "server.address": "postgres",
+      "server.port": "5432",
+      "user.name": "postgres",
+      "db.namespace": "demo",
+      "db.query.text": "SELECT id, customer_id, total_cents, status FROM orders ORDER BY id LIMIT 20",
+      "db.operation.name": "SELECT",
+      "pgx.rows_affected": "7"
+    },
+    "expect": {
+      "wire": {
+        "db.system.name": "postgresql",
+        "server.address": "postgres",
+        "server.port": "5432",
+        "user.name": "postgres",
+        "db.namespace": "demo",
+        "db.operation.name": "SELECT",
+        "pgx.rows_affected": "7"
+      },
+      "identity": {
+        "db.system.name": "postgresql",
+        "db.namespace": "demo",
+        "db.operation.name": "SELECT"
+      },
+      "drift": [{ "kind": "unimplemented-rule", "key": "db.query.text" }]
+    }
+  },
+  {
+    "name": "prepare span — the pgx statement-cache hash is dropped",
+    "why": "This span kind is the source of the backend non-determinism PRO-63 tripped over: pgx emits it only the first time a statement is prepared on a pooled connection. Its identity set is deliberately identical to a query span's, so canonicalization is what has to absorb the difference.",
+    "scope": "github.com/exaring/otelpgx",
+    "attributes": {
+      "db.system.name": "postgresql",
+      "pgx.prepare_stmt.name": "stmtcache_c8bc407ba1994dfcea6a2f26e493d8134c13ada62ebcc23d",
+      "server.address": "postgres",
+      "server.port": "5432",
+      "user.name": "postgres",
+      "db.namespace": "demo",
+      "db.operation.name": "SELECT",
+      "db.query.text": "SELECT id, customer_id, total_cents, status FROM orders ORDER BY id LIMIT 20"
+    },
+    "expect": {
+      "wire": {
+        "db.system.name": "postgresql",
+        "server.address": "postgres",
+        "server.port": "5432",
+        "user.name": "postgres",
+        "db.namespace": "demo",
+        "db.operation.name": "SELECT"
+      },
+      "identity": {
+        "db.system.name": "postgresql",
+        "db.namespace": "demo",
+        "db.operation.name": "SELECT"
+      },
+      "drift": [{ "kind": "unimplemented-rule", "key": "db.query.text" }]
+    }
+  },
+  {
+    "name": "pool.acquire — no query, no operation",
+    "scope": "github.com/exaring/otelpgx",
+    "attributes": {
+      "db.system.name": "postgresql",
+      "server.address": "postgres",
+      "server.port": "5432",
+      "user.name": "postgres",
+      "db.namespace": "demo"
+    },
+    "expect": {
+      "wire": {
+        "db.system.name": "postgresql",
+        "server.address": "postgres",
+        "server.port": "5432",
+        "user.name": "postgres",
+        "db.namespace": "demo"
+      },
+      "identity": {
+        "db.system.name": "postgresql",
+        "db.namespace": "demo"
+      },
+      "drift": []
+    }
+  },
+  {
+    "name": "abandoned fetch — teardown markers are identity-bearing",
+    "why": "PRO-61's markers. A forest containing an abandonment genuinely differs from one that does not, so they are identity:true — but optional, because a healthy interaction carries neither and `required` would fail every green run.",
+    "scope": "@opentelemetry/instrumentation-fetch",
+    "attributes": {
+      "http.request.method": "GET",
+      "url.full": "http://localhost:8080/api/analytics",
+      "weft.abandoned": true
+    },
+    "expect": {
+      "wire": {
+        "http.request.method": "GET",
+        "http.route": "/api/analytics",
+        "weft.abandoned": true
+      },
+      "identity": {
+        "http.request.method": "GET",
+        "http.route": "/api/analytics",
+        "weft.abandoned": true
+      },
+      "drift": []
+    }
+  },
+  {
+    "name": "unknown attribute — dropped, and loudly",
+    "why": "The ticket's own upgrade scenario. Default-deny means a new attribute can neither leak nor destabilize the gate; the drift entry is what stops the drop being silent.",
+    "scope": "github.com/exaring/otelpgx",
+    "attributes": {
+      "db.system.name": "postgresql",
+      "db.response.returned_rows": "7"
+    },
+    "expect": {
+      "wire": { "db.system.name": "postgresql" },
+      "identity": { "db.system.name": "postgresql" },
+      "drift": [{ "kind": "unknown", "key": "db.response.returned_rows" }]
+    }
+  },
+  {
+    "name": "resource — service.name is the only identity-bearing one",
+    "table": "resource",
+    "why": "identity:true on telemetry.sdk.version would invalidate the golden forest on every OTel bump. host.name and process.pid are PRO-74's named volatile fields.",
+    "attributes": {
+      "service.name": "relay-go",
+      "telemetry.sdk.name": "opentelemetry",
+      "telemetry.sdk.version": "2.10.0",
+      "host.name": "a-laptop.local",
+      "process.pid": "4711"
+    },
+    "expect": {
+      "wire": {
+        "service.name": "relay-go",
+        "telemetry.sdk.name": "opentelemetry",
+        "telemetry.sdk.version": "2.10.0"
+      },
+      "identity": { "service.name": "relay-go" },
+      "drift": []
+    }
+  }
+]

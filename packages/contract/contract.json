@@ -1,0 +1,207 @@
+{
+  "version": 1,
+  "prefix": "weft.",
+
+  "resource": {
+    "service.name": {
+      "disposition": "keep",
+      "identity": true,
+      "status": "required",
+      "note": "The one identity-bearing resource attribute. Names the deployed service rather than describing it; PRO-76 runs one binary as several hops and each must report a distinct name or they collapse into one node."
+    },
+    "telemetry.sdk.name": { "disposition": "keep", "identity": false, "status": "optional" },
+    "telemetry.sdk.language": { "disposition": "keep", "identity": false, "status": "optional" },
+    "telemetry.sdk.version": {
+      "disposition": "keep",
+      "identity": false,
+      "status": "optional",
+      "note": "identity:true here would invalidate the golden forest on every OTel dependency bump — a red gate with no defect behind it."
+    },
+    "deployment.environment.name": { "disposition": "keep", "identity": false, "status": "optional" },
+    "host.name": {
+      "disposition": "drop",
+      "identity": false,
+      "status": "optional",
+      "note": "Volatile per PRO-74. Also identifies a machine."
+    },
+    "host.id": { "disposition": "drop", "identity": false, "status": "optional" },
+    "process.pid": {
+      "disposition": "drop",
+      "identity": false,
+      "status": "optional",
+      "note": "Volatile per PRO-74 — changes on every restart."
+    },
+    "process.command_line": {
+      "disposition": "drop",
+      "identity": false,
+      "status": "optional",
+      "note": "Routinely carries secrets passed as flags."
+    }
+  },
+
+  "attributes": {
+    "db.system.name": { "disposition": "keep", "identity": true, "status": "required" },
+    "db.namespace": { "disposition": "keep", "identity": true, "status": "required" },
+    "db.operation.name": { "disposition": "keep", "identity": true, "status": "required" },
+
+    "db.collection.name": {
+      "disposition": "keep",
+      "identity": true,
+      "status": "derived",
+      "issue": "PRO-77",
+      "note": "The attribute that restores discriminating power to query spans. otelpgx v0.11.1 emits it only on CopyFrom, never on the query path, so nothing produces it yet — every query span currently hashes identically and the canonical forest records only how many queries ran, not which."
+    },
+    "db.query.text": {
+      "disposition": "derive",
+      "to": "db.collection.name",
+      "rule": "sql-table",
+      "identity": false,
+      "status": "required",
+      "issue": "PRO-77",
+      "note": "Simultaneously the worst leak on the board (raw SQL with literals) and the only input to db.collection.name. derive does both jobs: the raw text never reaches the wire, the derived table name does. required, not planned — the attribute is emitted today; it is the sql-table builtin that does not exist yet, which is reported as unimplemented-rule drift, and until it lands the input is dropped rather than leaked."
+    },
+    "pgx.prepare_stmt.name": {
+      "disposition": "drop",
+      "identity": false,
+      "status": "optional",
+      "note": "An opaque pgx statement-cache hash. Its cardinality tracks statement text and it has no debugging value once db.collection.name exists."
+    },
+    "pgx.rows_affected": {
+      "disposition": "keep",
+      "identity": false,
+      "status": "optional",
+      "note": "Kept because it is genuinely useful and carries nothing sensitive; excluded from identity because it encodes database contents. identity:true here would make the canonical form vary with the seed data."
+    },
+    "user.name": {
+      "disposition": "keep",
+      "identity": false,
+      "status": "optional",
+      "note": "Set by otelpgx to the database role, not an end user. Excluded from identity because an app using per-tenant roles would make it high-cardinality."
+    },
+
+    "http.request.method": { "disposition": "keep", "identity": true, "status": "required" },
+    "http.response.status_code": {
+      "disposition": "keep",
+      "identity": true,
+      "status": "required",
+      "note": "identity:true is deliberate — a run that 500s is genuinely a different tree from one that 200s, and the gate should say so."
+    },
+    "http.route": {
+      "disposition": "keep",
+      "identity": true,
+      "status": "derived",
+      "note": "Derive target for url.full (browser) and url.path (backend). It exists here so both sources agree on one destination and so the derived value's identity flag is stated once."
+    },
+    "page.route": {
+      "disposition": "keep",
+      "identity": true,
+      "status": "derived",
+      "note": "Derive target for url.full on the interaction root only — the page the interaction happened on. Deliberately not http.route: a click is not an HTTP request."
+    },
+    "http.response.body.size": {
+      "disposition": "keep",
+      "identity": false,
+      "status": "optional",
+      "note": "Data-dependent — 3 distinct values across 4 spans in the captured fixture run."
+    },
+    "network.protocol.version": { "disposition": "keep", "identity": false, "status": "optional" },
+    "server.address": {
+      "disposition": "keep",
+      "identity": false,
+      "status": "optional",
+      "note": "Environment, not identity: the same trace shape must canonicalize equal whether the API is at localhost or in production."
+    },
+    "server.port": { "disposition": "keep", "identity": false, "status": "optional" },
+    "url.scheme": {
+      "disposition": "keep",
+      "identity": false,
+      "status": "optional",
+      "note": "http in dev and https in prod; identity:true would make the two environments incomparable."
+    },
+
+    "url.full": {
+      "disposition": "derive",
+      "to": "http.route",
+      "rule": "url-route",
+      "identity": false,
+      "status": "required",
+      "note": "identity lives on http.route, not here: the raw value is dropped, and an attribute that never reaches the wire cannot be canonicalized on. instrumentation-fetch has no route table — it has a string — so the route has to be recovered from the URL. Raw url.full carries the query string, which is a leak, and unmasked path identifiers, which break the gate. See the @weft/browser override: on the interaction root this key means the page, not a request."
+    },
+    "url.path": {
+      "disposition": "derive",
+      "to": "http.route",
+      "rule": "url-route",
+      "identity": false,
+      "status": "required",
+      "note": "otelhttp's server-side spelling. Same destination as url.full so browser and backend spans agree on one route attribute."
+    },
+
+    "client.address": { "disposition": "drop", "identity": false, "status": "optional", "note": "IP address." },
+    "network.peer.address": { "disposition": "drop", "identity": false, "status": "optional", "note": "IP address." },
+    "network.peer.port": {
+      "disposition": "drop",
+      "identity": false,
+      "status": "optional",
+      "note": "Ephemeral — 4 distinct values across 4 spans. Useless without peer.address, which is dropped."
+    },
+    "user_agent.original": {
+      "disposition": "drop",
+      "identity": false,
+      "status": "optional",
+      "note": "High-cardinality and a fingerprinting vector."
+    },
+
+    "exception.type": { "disposition": "keep", "identity": false, "status": "optional" },
+    "exception.message": {
+      "disposition": "drop",
+      "identity": false,
+      "status": "optional",
+      "issue": "PRO-64",
+      "note": "Classified here so PRO-64 is a registration, not a policy decision. An allowlist cannot contain it: the message is free text assembled at the throw site and routinely interpolates whatever the code was holding."
+    },
+    "exception.stacktrace": {
+      "disposition": "drop",
+      "identity": false,
+      "status": "optional",
+      "note": "Carries file paths, and frame arguments on some runtimes."
+    },
+
+    "weft.interaction": { "disposition": "keep", "identity": true, "status": "required" },
+    "event_type": {
+      "disposition": "keep",
+      "identity": true,
+      "status": "required",
+      "note": "Unprefixed on purpose. The interaction root keeps instrumentation-user-interaction's spelling even though the root is ours now (ADR-0003) — nothing downstream should have to know it changed hands."
+    },
+    "target_element": { "disposition": "keep", "identity": true, "status": "required" },
+    "target_xpath": {
+      "disposition": "keep",
+      "identity": true,
+      "status": "required",
+      "note": "identity:true is a calculated risk. Without it every click hashes the same and the gate cannot tell button A from button B. But an app whose markup reads id=\"order-42\" puts a record id straight into the identity set. PRO-74's cardinality fixture is the guard: it fires N distinct interactions and watches the ratio of distinct values to distinct inputs."
+    },
+    "weft.abandoned": {
+      "disposition": "keep",
+      "identity": true,
+      "status": "optional",
+      "note": "optional, not required: a normally completed interaction carries neither this nor weft.truncated, so requiring it would fail every healthy run. identity:true because a forest containing an abandonment genuinely differs from one that does not."
+    },
+    "weft.truncated": { "disposition": "keep", "identity": true, "status": "optional" },
+    "weft.interaction.unsettled": { "disposition": "keep", "identity": true, "status": "optional" }
+  },
+
+  "overrides": {
+    "@weft/browser": {
+      "url.full": {
+        "disposition": "derive",
+        "to": "page.route",
+        "rule": "url-route",
+        "identity": false,
+        "status": "required",
+        "note": "On the interaction root url.full is the page the user was on, not a request URL. A click is not an HTTP request and has no http.route; deriving one would put a lie on the span."
+      }
+    }
+  },
+
+  "ignore": []
+}

@@ -1,4 +1,4 @@
-.PHONY: dev dev-fresh down logs test test-e2e lint layers tidy
+.PHONY: dev dev-fresh down logs test test-e2e lint layers tidy contract-sync
 
 COMPOSE := docker compose -f infra/local-stack/docker-compose.yml
 
@@ -45,6 +45,14 @@ test-e2e:
 lint:
 	@for m in $(GO_MODULES); do (cd $$m && go vet ./...) || exit 1; done
 	pnpm -r lint
+
+# packages/go embeds contract.json, and //go:embed cannot reach outside its own
+# module — so packages/go/contract.json is a copy of the source of truth in
+# packages/contract. Run this after editing the contract. You do not have to
+# remember: TestContractCopyMatchesSource fails until the two match, so `make
+# test` tells you, and the copy cannot rot silently.
+contract-sync:
+	cp packages/contract/contract.json packages/go/contract.json
 
 # Tier boundaries: nothing imports ee/, packages/ never imports the test bench.
 layers:

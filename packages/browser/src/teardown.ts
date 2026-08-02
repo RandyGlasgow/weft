@@ -26,39 +26,12 @@ import type {
   Span,
   SpanProcessor,
 } from "@opentelemetry/sdk-trace-base";
+// Names and their rationale live in ./attributes, which imports nothing — so
+// the package's attribute surface can be read (by contract.test.mjs, or by a
+// consumer building an allowlist) without loading a tracing pipeline.
+import { ATTR_ABANDONED, ATTR_TRUNCATED } from "./attributes";
 
-/**
- * Marks a span that did not finish on its own — we ended it at page teardown
- * because the alternative was losing it entirely.
- *
- * `weft.` is this system's attribute prefix, claimed here as the first custom
- * attribute and binding on the Go package and anything downstream. Per
- * docs/attributes.md, changing it later invalidates every stored trace.
- *
- * Deliberately a bare boolean. A reason field can be added later without
- * invalidating anything; a prefix change cannot.
- */
-export const ATTR_ABANDONED = "weft.abandoned";
-
-/**
- * Marks a span we ended early whose request had actually COMPLETED — it was
- * only still waiting out instrumentation-fetch's 300ms observer window.
- *
- * These are not abandonments and must not be counted as such: the request
- * succeeded and the user was not left waiting. What is wrong with them is the
- * duration. OTel would have ended them at the response timestamp it captured at
- * the top of `_endSpan`; we end them at teardown, which overstates them by up to
- * that 300ms window. So the duration is an UPPER BOUND, not a measurement.
- *
- * Recovering the true end time is possible — the intended timestamp is the
- * instant `http.response.status_code` is set — but reading it means patching
- * each span's `setAttribute` to observe when an instrumentation writes a
- * particular key. That couples this package to instrumentation internals, in a
- * package already pinned to the OTel 2.x line. Labelling the imprecision is the
- * cheaper honest answer; the attribute is additive, so a sharper end time can be
- * introduced later without invalidating stored traces.
- */
-export const ATTR_TRUNCATED = "weft.truncated";
+export { ATTR_ABANDONED, ATTR_TRUNCATED };
 
 /**
  * Set by instrumentation-fetch at response time, in the same synchronous block

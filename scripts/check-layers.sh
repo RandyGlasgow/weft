@@ -33,10 +33,19 @@ else
 fi
 
 # --- Rule 2: packages/ must not import the test bench ----------------------
-# Matches both spellings that can reach it: a Go module path or relative import
-# containing fixtures/ or harness/, and a workspace package name.
+# The rule is about imports that ESCAPE packages/, so the pattern matches the
+# three spellings that can actually reach another tier:
+#
+#   ../fixtures/ , ../harness/   a relative path climbing out
+#   weft/fixtures/ ...           a Go module path
+#   @weft/fixture... , @weft/harness   a workspace package name
+#
+# It deliberately does NOT match a bare `fixtures/`. `packages/contract` has its
+# own `fixtures/` directory holding the conformance cases, and `./fixtures/x`
+# never leaves the package — the earlier pattern flagged it, which is the lint
+# lying rather than the code being wrong.
 if [ -d packages ]; then
-  layer_violations=$(grep -rnE '(from|")[^"]*(fixtures|harness)/|@weft/(fixture|harness)' packages \
+  layer_violations=$(grep -rnE '(from|")[^"]*\.\./(fixtures|harness)/|weft/(fixtures|harness)/|@weft/(fixture|harness)' packages \
     "${SRC[@]}" "${SKIP[@]}" 2>/dev/null || true)
 
   if [ -n "$layer_violations" ]; then

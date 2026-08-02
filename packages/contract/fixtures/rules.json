@@ -1,0 +1,49 @@
+[
+  {
+    "rule": "url-route",
+    "why": "Two implementations of this builtin have to agree character for character, in languages whose URL parsers do not. These cases are the contract between them. `out: null` means the builtin declined and the input is dropped.",
+    "cases": [
+      { "in": "http://localhost:8080/api/orders", "out": "/api/orders" },
+      { "in": "http://localhost:5173/", "out": "/" },
+      { "in": "http://localhost:8080", "out": "/", "why": "authority with no path" },
+      { "in": "/api/orders", "out": "/api/orders", "why": "otelhttp's url.path is already a path" },
+      { "in": "/api/orders/", "out": "/api/orders", "why": "one trailing slash normalised — same route, must not hash differently" },
+
+      { "in": "/api/orders/42", "out": "/api/orders/{id}" },
+      { "in": "/orders/42/items/7", "out": "/orders/{id}/items/{id}" },
+      {
+        "in": "https://x.test/api/u/9f2c4a1b-1111-4222-8333-444455556666",
+        "out": "/api/u/{id}",
+        "why": "uuid"
+      },
+      {
+        "in": "http://h/a/01ARZ3NDEKTSV4RRFFQ69G5FAV/b",
+        "out": "/a/{id}/b",
+        "why": "ulid, and masking it must not disturb the segments around it"
+      },
+      { "in": "/files/deadbeefcafe1234", "out": "/files/{id}", "why": "long hex" },
+
+      {
+        "in": "/api/orders?since=2024-01-01&token=hunter2",
+        "out": "/api/orders",
+        "why": "the query string is the leak in url.full"
+      },
+      { "in": "/api/orders#section", "out": "/api/orders" },
+      {
+        "in": "http://h/api/orders/42?token=hunter2",
+        "out": "/api/orders/{id}",
+        "why": "query stripped before masking, so ? cannot be mistaken for a separator"
+      },
+
+      {
+        "in": "/api/search/shoes",
+        "out": "/api/search/shoes",
+        "why": "not id-shaped — the builtin declines to guess rather than over-masking"
+      },
+      { "in": "/api/v2/orders", "out": "/api/v2/orders", "why": "v2 is not an identifier" },
+      { "in": "/health", "out": "/health" },
+
+      { "in": "", "out": null, "why": "declines; input dropped" }
+    ]
+  }
+]

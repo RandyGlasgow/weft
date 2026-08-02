@@ -1,0 +1,26 @@
+{
+  // Standalone typecheck, per ADR-0001. This package ships to three runtimes
+  // and must not acquire an environment assumption from any of them: no DOM,
+  // no node types, no bundler globals. The lib list is deliberately bare —
+  // if this ever needs `fetch` or `process`, that is the signal something
+  // environment-specific has leaked into the contract layer.
+  "compilerOptions": {
+    "target": "ES2020",
+    "lib": ["ES2020"],
+    "module": "ESNext",
+    "skipLibCheck": true,
+
+    "moduleResolution": "Bundler",
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "moduleDetection": "force",
+    "noEmit": true,
+
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true
+  },
+  "include": ["src"]
+}

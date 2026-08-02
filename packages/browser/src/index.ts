@@ -32,9 +32,52 @@ import type {
   InteractionOptions,
 } from "./interaction";
 
+import { ATTR_ABANDONED, ATTR_TRUNCATED } from "./teardown";
+import {
+  ATTR_INTERACTION,
+  ATTR_UNSETTLED,
+  ATTR_EVENT_TYPE,
+  ATTR_TARGET_ELEMENT,
+  ATTR_TARGET_XPATH,
+  ATTR_URL_FULL,
+} from "./interaction";
+
 export { ATTR_ABANDONED, ATTR_TRUNCATED } from "./teardown";
-export { ATTR_INTERACTION, ATTR_UNSETTLED } from "./interaction";
+export {
+  ATTR_INTERACTION,
+  ATTR_UNSETTLED,
+  ATTR_EVENT_TYPE,
+  ATTR_TARGET_ELEMENT,
+  ATTR_TARGET_XPATH,
+  ATTR_URL_FULL,
+} from "./interaction";
 export type { InteractionEnd, InteractionEndListener, InteractionOptions };
+
+/**
+ * Every attribute this package writes.
+ *
+ * Assembled from the constants themselves rather than restated, and living here
+ * rather than in either module, because it is the whole package's surface.
+ *
+ * `contract.test.mjs` fails if anything in this list is unclassified in
+ * `@weft/contract`. Without that check, adding an attribute to the SDK and
+ * forgetting the contract means it is silently dropped the moment PRO-65 turns
+ * default-deny on — and the symptom would look like an instrumentation bug
+ * rather than a missing line of JSON.
+ *
+ * Exported rather than test-only: a consumer assembling its own allowlist wants
+ * exactly this list.
+ */
+export const EMITTED_ATTRIBUTES: readonly string[] = [
+  ATTR_INTERACTION,
+  ATTR_UNSETTLED,
+  ATTR_EVENT_TYPE,
+  ATTR_TARGET_ELEMENT,
+  ATTR_TARGET_XPATH,
+  ATTR_URL_FULL,
+  ATTR_ABANDONED,
+  ATTR_TRUNCATED,
+];
 
 export interface TracingOptions {
   /**
