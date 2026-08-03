@@ -1,6 +1,6 @@
 # harness
 
-Tier 3: the determinism and conformance driver. Barely started — two tests.
+Tier 3: the determinism and conformance driver.
 
 It drives `fixtures/` through the same interaction repeatedly, collects the
 resulting spans, canonicalizes each trace into a comparable form, and asserts
@@ -61,13 +61,56 @@ Four things they establish that PRO-74 should inherit rather than rediscover:
 - **The backend subtree is not deterministic and canonicalization is not
   optional.** `relay-go` emits a `prepare SELECT` span only the first time a
   statement is prepared on a pooled connection, so identical interactions yield
-  8 or 9 of them depending on which connection they drew. PRO-63's "100
-  identical trees" is unachievable on raw spans; something has to absorb this.
-  Part of that absorption now exists — `identity.test.mjs` proves the contract's
-  identity projection drops the data-dependent and ephemeral attributes — but the
-  *structural* half, a prepare span appearing at all, is still PRO-74's.
+  a different number of them depending on which connection they drew. PRO-63's
+  "100 identical trees" is unachievable on raw spans; something has to absorb
+  this. Both halves now exist: `identity.test.mjs` proves the contract's identity
+  projection drops the data-dependent and ephemeral attributes, and
+  `canonical.mjs` absorbs the structural half.
 
-PRO-74 is expected to absorb the two end-to-end tests; they are narrow first
-cases, not a design for the canonicalizer. `identity.test.mjs` is different in
-kind — it is the contract's own assertion about what canonical identity contains,
-and it should outlive the canonicalizer rather than be folded into it.
+## The canonicalizer and the two green gates (PRO-74)
+
+`canonical.mjs` is the instrument: it groups spans into a forest, absorbs
+warm-up artifacts, and reduces each root to a Merkle hash of
+`name + kind + identity + sorted(child hashes)`. `sink.mjs` reads the collector's
+file exporter. `canonical.test.mjs` asserts the instrument's own properties over
+synthetic spans and runs in `make test`; `determinism.test.mjs` is the gate and
+needs a stack.
+
+**When the gate goes red, read `canonical.test.mjs` first.** A defect in the
+instrument fails there by name — "span name discriminates spans whose identity
+attributes are identical" — where the same defect at the gate reads only as "the
+SDK is non-deterministic". Every property in that file is pinned by a planted
+mutation, so an assertion that stops discriminating is a caught regression rather
+than a quiet one.
+
+Three things it is worth knowing before changing any of it:
+
+- **The variance the gate exists to absorb is real and was measured.** Twelve
+  identical clicks produced **five** distinct forests. The entire difference was
+  `prepare` spans (0–5 per run) and `connect` (0–2) — pgx emits a prepare once
+  per statement per pooled connection, so it depends on which connection the
+  interaction drew. `pool.acquire` was stable at 9 and is *not* a source of
+  non-determinism, contrary to what PRO-74's description assumed.
+- **Warm-up spans are absorbed by a name-free rule**: a leaf child whose identity
+  projection equals its parent's carries nothing its parent does not already
+  carry. Over 320 real spans that rule absorbed exactly the 18 prepares and 2
+  connects and nothing else. Nothing here knows what pgx is. The count is
+  reported beside the canonical form and never inside it — it varies by design,
+  so hashing it would restore the non-determinism the collapse removes, and
+  dropping it silently would blind the gate to the pool churn PRO-67 cares about.
+- **The cross-process ordering invariant is reported, not asserted.** Those
+  timestamps come from two uncorrected clocks whose offset drifts — measured
+  sliding from ~20 ms to ~0.5 ms across one 37-minute session — so 3 of 159 pairs
+  showed a child starting up to 0.20 ms before its parent. Judging that needs a
+  threshold, and a threshold is what this gate refuses. PRO-66's skew correction
+  is what earns the assertion; until then the distribution is printed every run.
+  The *duration* half of the invariant is asserted across the boundary, because a
+  duration is a difference of two readings from one clock and skew cancels out.
+
+`identity.test.mjs` is different in kind from all of it — the contract's own
+assertion about what canonical identity contains — and should outlive the
+canonicalizer rather than be folded into it.
+
+The three older end-to-end tests still carry their own sink readers rather than
+importing `sink.mjs`. Deliberate: rewriting three working tests changes their
+evidence, and that is not this issue's to do.
