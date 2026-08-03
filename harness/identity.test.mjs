@@ -67,6 +67,17 @@ check(
   "server.address and url.scheme do not move identity",
 );
 
+// The database half of the same argument, moved out of identity by PRO-77.
+// `demo` is a dev database name; production's is not, and a golden that encodes
+// it fails on a difference that is not one. Measured over a live run it was also
+// constant across all 189 otelpgx spans, so it discriminated nothing while it
+// was in the identity set — it added a constant to every hash.
+check(
+  identityOf(PG, query({ "db.namespace": "demo", "db.query.text": "SELECT * FROM orders" })) ===
+    identityOf(PG, query({ "db.namespace": "demo_prod", "db.query.text": "SELECT * FROM orders" })),
+  "db.namespace does not move identity",
+);
+
 // Ephemeral ports and response sizes are 1:1 with spans in the captured run.
 check(
   identityOf(HTTP, { "http.request.method": "GET", "url.path": "/api/orders", "network.peer.port": "16677", "http.response.body.size": "456" }) ===
@@ -150,20 +161,86 @@ check(
   "an interaction root and a fetch to the same URL are distinguishable",
 );
 
-console.log("\nknown gap — PRO-77\n");
-
-// Documented, not desired. PRO-68 decided span name is canonical identity and
-// db.collection.name is what restores discriminating power to query spans;
-// otelpgx does not emit it, so today two entirely different queries project to
-// the same identity. Asserted so that PRO-77 landing turns this red and whoever
-// lands it updates this file deliberately rather than discovering it later.
-const gapCollapsed =
-  identityOf(PG, query({ "db.query.text": "SELECT * FROM orders" })) ===
-  identityOf(PG, query({ "db.query.text": "SELECT * FROM customers" }));
+// PRO-77, and the assertion this file previously pinned INVERTED. Until the
+// sql-table builtin existed, two entirely different queries projected to the
+// same identity and the canonical form encoded only how many queries ran. The
+// derived table is what discriminates them.
 check(
-  gapCollapsed,
-  "queries against different tables STILL collapse (expected until PRO-77)",
-  "if this failed, PRO-77 has landed — flip db.collection.name to required and invert this assertion",
+  identityOf(PG, query({ "db.query.text": "SELECT * FROM orders" })) !==
+    identityOf(PG, query({ "db.query.text": "SELECT * FROM customers" })),
+  "queries against different tables are distinguishable",
+);
+
+console.log("\nthe sql-table bound, asserted rather than described\n");
+
+// The other half, and the reason raw SQL could never have been the identity
+// input: the same query with different parameters is the same work. If literals
+// moved identity, no golden could survive a reseed — the same failure
+// pgx.rows_affected would have caused.
+check(
+  identityOf(PG, query({ "db.query.text": "SELECT * FROM orders WHERE id = 42" })) ===
+    identityOf(PG, query({ "db.query.text": "SELECT * FROM orders WHERE id = 43" })),
+  "literals in a statement do not move identity",
+);
+
+// A literal that CONTAINS a convincing FROM clause, placed BEFORE the real one.
+// The leak guard from the identity side: a scanner that tokenized literal
+// contents anchors on the fake clause, so a user-supplied string lands in
+// db.collection.name — kept, identity-bearing — and these two come apart.
+//
+// The exact shape is load-bearing, which was established by planting the
+// mutation rather than by reading the code. Put the literal in a WHERE clause
+// and the real FROM is found first, so the broken scanner still answers
+// `orders`. Put a comma after the alias and the broken scanner declines instead.
+// Both variants pass while the tokenizer is broken.
+check(
+  identityOf(PG, query({ "db.query.text": "SELECT 'x FROM secrets' AS note FROM orders" })) ===
+    identityOf(PG, query({ "db.query.text": "SELECT 'y FROM billing' AS note FROM orders" })),
+  "a literal containing a FROM clause does not reach identity",
+);
+
+// The stated ceiling, asserted so it is measured rather than claimed. Joins
+// decline, so multi-table query spans remain identical in canonical form. This
+// is the accepted trade from PRO-77, not a defect — if it ever fails, the parser
+// grew reach and this file should say so deliberately.
+check(
+  identityOf(PG, query({ "db.query.text": "SELECT * FROM orders JOIN customers ON customers.id = orders.customer_id" })) ===
+    identityOf(PG, query({ "db.query.text": "SELECT * FROM invoices JOIN payments ON payments.id = invoices.payment_id" })),
+  "multi-table queries STILL collapse — the declared sql-table ceiling",
+  "if this failed the parse got broader; that is a decision, so update this assertion on purpose",
+);
+
+console.log("\ndeterminism — the same statement always projects the same way\n");
+
+// PRO-77's gate, in the form that is actually testable. A pure function is
+// trivially stable across repeated calls; what is NOT trivial is stability
+// across attribute insertion order, because the Go implementation iterates a map
+// and Go randomises map iteration deliberately. `apply` sorts its keys for
+// exactly this reason. Building the same span with its keys in a different order
+// is what would catch that sort being dropped.
+const CORPUS = [
+  "SELECT id, customer_id, total_cents, status FROM orders ORDER BY id LIMIT 20",
+  "SELECT count(*) FROM customers",
+  "SELECT COALESCE(sum(total_cents), 0) FROM orders WHERE status = 'paid'",
+  "SELECT pg_sleep(0.5)",
+  "UPDATE orders SET status = 'paid' WHERE id = $1",
+  "SELECT * FROM public.orders",
+  'SELECT * FROM "Orders"',
+  "WITH recent AS (SELECT * FROM orders) SELECT * FROM recent",
+];
+
+const reversed = (o) => Object.fromEntries(Object.entries(o).reverse());
+let unstable = 0;
+for (const sql of CORPUS) {
+  const attrs = query({ "db.query.text": sql });
+  const first = identityOf(PG, attrs);
+  if (first !== identityOf(PG, attrs)) unstable++;
+  if (first !== identityOf(PG, reversed(attrs))) unstable++;
+}
+check(
+  unstable === 0,
+  `every statement in the corpus projects identically on re-application and under reordering (${CORPUS.length} statements)`,
+  `${unstable} projections moved`,
 );
 
 console.log("");

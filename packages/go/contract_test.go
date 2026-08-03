@@ -94,7 +94,8 @@ func TestURLRouteFixtures(t *testing.T) {
 		builtin, ok := Builtins[fx.Rule]
 		if !ok {
 			// A rule named in the contract but not implemented is a recorded
-			// gap, not a failure — sql-table is PRO-77.
+			// gap, not a failure. Every rule in the contract has a builtin as of
+			// PRO-77, so nothing takes this path today.
 			t.Logf("gap: no builtin named %q; %d cases skipped", fx.Rule, len(fx.Cases))
 			continue
 		}

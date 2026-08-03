@@ -122,8 +122,8 @@
     }
   },
   {
-    "name": "query span — raw SQL dropped, and the gap is reported",
-    "why": "db.query.text is the worst leak on the board and the only input to db.collection.name. Until PRO-77 implements the sql-table builtin the input is dropped rather than leaked, and the run reports unimplemented-rule. pgx.rows_affected ships but is not identity: it encodes the seed data.",
+    "name": "query span — raw SQL dropped, the table derived from it",
+    "why": "db.query.text is the worst leak on the board and the only input to db.collection.name. PRO-77's sql-table builtin does both jobs at once: the statement text never reaches the wire, and the one thing on it worth canonicalizing on does. Before this landed, every query span in a run projected to an identical identity and the canonical form encoded only HOW MANY queries ran. pgx.rows_affected ships but is not identity: it encodes the seed data.",
     "scope": "github.com/exaring/otelpgx",
     "attributes": {
       "db.system.name": "postgresql",
@@ -143,19 +143,49 @@
         "user.name": "postgres",
         "db.namespace": "demo",
         "db.operation.name": "SELECT",
+        "db.collection.name": "orders",
         "pgx.rows_affected": "7"
       },
       "identity": {
         "db.system.name": "postgresql",
+        "db.operation.name": "SELECT",
+        "db.collection.name": "orders"
+      },
+      "drift": []
+    }
+  },
+  {
+    "name": "query span — a statement the parse declines",
+    "why": "The bound, at the span level. `SELECT pg_sleep(0.5)` is a real statement from fixtures/relay-go and it names no collection at all, so the builtin declines, the raw text is still dropped, and the span carries no db.collection.name. Declining is reported as derive-declined, which is recorded drift rather than a failure — the distinction that keeps a known ceiling from reading as a defect. Its identity set is what every query span used to look like.",
+    "scope": "github.com/exaring/otelpgx",
+    "attributes": {
+      "db.system.name": "postgresql",
+      "server.address": "postgres",
+      "server.port": "5432",
+      "user.name": "postgres",
+      "db.namespace": "demo",
+      "db.query.text": "SELECT pg_sleep(0.5)",
+      "db.operation.name": "SELECT"
+    },
+    "expect": {
+      "wire": {
+        "db.system.name": "postgresql",
+        "server.address": "postgres",
+        "server.port": "5432",
+        "user.name": "postgres",
         "db.namespace": "demo",
         "db.operation.name": "SELECT"
       },
-      "drift": [{ "kind": "unimplemented-rule", "key": "db.query.text" }]
+      "identity": {
+        "db.system.name": "postgresql",
+        "db.operation.name": "SELECT"
+      },
+      "drift": [{ "kind": "derive-declined", "key": "db.query.text" }]
     }
   },
   {
     "name": "prepare span — the pgx statement-cache hash is dropped",
-    "why": "This span kind is the source of the backend non-determinism PRO-63 tripped over: pgx emits it only the first time a statement is prepared on a pooled connection. Its identity set is deliberately identical to a query span's, so canonicalization is what has to absorb the difference.",
+    "why": "This span kind is the source of the backend non-determinism PRO-63 tripped over: pgx emits it only the first time a statement is prepared on a pooled connection. Its identity set is deliberately identical to a query span's — including the derived table, since otelpgx sets db.query.text on this path too — so canonicalization is what has to absorb the difference. What keeps the two apart at all is the span NAME: otelpgx prefixes them `query ` and `prepare `, and packages/go appends the table rather than rebuilding the name, precisely so that distinction survives.",
     "scope": "github.com/exaring/otelpgx",
     "attributes": {
       "db.system.name": "postgresql",
@@ -174,18 +204,20 @@
         "server.port": "5432",
         "user.name": "postgres",
         "db.namespace": "demo",
-        "db.operation.name": "SELECT"
+        "db.operation.name": "SELECT",
+        "db.collection.name": "orders"
       },
       "identity": {
         "db.system.name": "postgresql",
-        "db.namespace": "demo",
-        "db.operation.name": "SELECT"
+        "db.operation.name": "SELECT",
+        "db.collection.name": "orders"
       },
-      "drift": [{ "kind": "unimplemented-rule", "key": "db.query.text" }]
+      "drift": []
     }
   },
   {
     "name": "pool.acquire — no query, no operation",
+    "why": "Nothing here is derived and, since PRO-77 moved db.namespace out of identity, nothing here discriminates either: every pool.acquire span in a run now projects to the same single-key identity. That is correct — an acquire genuinely carries no information about what the interaction did — and it is why canonicalization, not the identity projection, is what has to absorb their varying count.",
     "scope": "github.com/exaring/otelpgx",
     "attributes": {
       "db.system.name": "postgresql",
@@ -203,8 +235,7 @@
         "db.namespace": "demo"
       },
       "identity": {
-        "db.system.name": "postgresql",
-        "db.namespace": "demo"
+        "db.system.name": "postgresql"
       },
       "drift": []
     }

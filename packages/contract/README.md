@@ -73,8 +73,8 @@ A click is not an HTTP request and has no route, so the interaction root derives
 `page.route` rather than `http.route`.
 
 Span *name* would be a bad key: `otelhttp` names spans `GET /api/orders`, so
-keying on name means enumerating routes — unbounded, and PRO-77 is about to
-rewrite them anyway.
+keying on name means enumerating routes — unbounded, and PRO-77 rewrote query
+span names on top of that.
 
 ## Derive rules are named builtins
 
@@ -88,13 +88,22 @@ other is exactly the drift this file exists to stop.
 | `url-route` | implemented | URL or path → low-cardinality route |
 | `stack-frames` | implemented | `exception.stacktrace` → `weft.exception.frames` |
 | `xpath-mask` | implemented | `target_xpath` → `weft.target_xpath` |
-| `sql-table` | **PRO-77** | `db.query.text` → `db.collection.name` |
+| `sql-table` | implemented | `db.query.text` → `db.collection.name` |
 
 Every builtin is **bounded**: it recognises what it recognises and declines the
 rest, rather than guessing. `stack-frames` skips any line that is not
 unambiguously a frame and declines outright if that leaves nothing — the input
 is arbitrary text from an arbitrary runtime, and guessing at it is how an
 exception message ends up back on the wire.
+
+`sql-table` is the case where the bound is not merely prudent but required.
+Semconv v1.40.0 says the collection name *"SHOULD NOT be extracted from
+`db.query.text` when the database system supports query text with multiple
+collections in non-batch operations"* — and Postgres does. Restricting the parse
+to statements that reach exactly one collection is what makes extracting anything
+at all conformant, so joins, CTEs, subqueries and set operations decline by
+design. "Improve it to handle CTEs" is not a small follow-up; it is how you end
+up owning a SQL dialect, and it would break the convention rather than serve it.
 
 A rule named in the contract but not implemented is reported as
 `unimplemented-rule` drift and its input is **dropped** — the safe direction,
