@@ -199,10 +199,39 @@ export class InteractionTracker implements SpanProcessor {
     this.armSettle(interaction);
   }
 
+  /**
+   * THE ROOT'S START TIME IS ITS EARLIEST CHILD'S START TIME, when that is
+   * earlier than the click's — the mirror of the end-time rule above.
+   *
+   * Without this the root's start comes from `hrTime()` in the click listener
+   * while its children's come from `instrumentation-fetch`, which back-dates a
+   * fetch span from the browser's resource-timing entry. Two clocks, and they
+   * disagree by fractions of a millisecond, so which one is "first" is a coin
+   * flip. PRO-74 measured the root starting 0.3–0.6 ms AFTER its own child on 3
+   * of 6 consecutive interactions — a parent that begins after its child, which
+   * is false about the world and red under the determinism gate's timing
+   * invariant.
+   *
+   * A tolerance would have hidden it. It is fixed here instead, because the
+   * defect is real: PRO-62 says a root's duration is the interaction's, and that
+   * was only true at the end. Now it is true at both ends, by construction, and
+   * the gate needs no threshold to believe it.
+   *
+   * A childless click is untouched — `onStart` never fires for it — so it keeps
+   * its zero duration.
+   */
   onStart(span: SdkSpan): void {
     const interaction = this.byTrace.get(span.spanContext().traceId);
     if (!interaction || interaction.ended) return;
     interaction.open += 1;
+    if (isLater(interaction.startTime, span.startTime)) {
+      interaction.startTime = span.startTime;
+      // The root has not been exported yet — it exports on `end()` — so its
+      // recorded start is still ours to correct. `startTime` is declared
+      // readonly on ReadableSpan, which is a promise to consumers rather than to
+      // the processor that owns the span; the cast says that deliberately.
+      (interaction.root as unknown as { startTime: HrTime }).startTime = span.startTime;
+    }
     this.clearSettle(interaction);
   }
 
