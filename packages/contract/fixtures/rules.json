@@ -129,5 +129,150 @@
       },
       { "in": "", "out": null, "why": "declines; input dropped" }
     ]
+  },
+  {
+    "rule": "sql-table",
+    "why": "PRO-77. db.query.text is dropped for carrying literals, and db.collection.name is what is kept in its place — on the wire AND in identity — so this builtin is the only thing standing between raw SQL and the determinism gate. Two properties are being pinned at once. The first is agreement: a Go and a TypeScript SQL scanner that disagree on one statement canonicalize two SDKs differently. The second is the bound itself — semconv v1.40.0 says the collection name SHOULD NOT be extracted from query text when the engine supports multi-collection statements, which Postgres does, so declining on everything ambiguous is not caution around the rule, it IS the rule. `out: null` means the builtin declined, the attribute is omitted and the span name is left alone.",
+    "cases": [
+      {
+        "in": "SELECT id, customer_id, total_cents, status FROM orders ORDER BY id LIMIT 20",
+        "out": "orders",
+        "why": "the measured statement, straight out of fixtures/relay-go/handlers.go. Commas in the select list are before the anchor and do not count as a second table; ORDER ends the table list."
+      },
+      { "in": "SELECT count(*) FROM orders", "out": "orders" },
+      { "in": "SELECT id, name, email, tier FROM customers ORDER BY id LIMIT 20", "out": "customers" },
+      {
+        "in": "SELECT COALESCE(sum(total_cents), 0) FROM orders WHERE status = 'paid'",
+        "out": "orders",
+        "why": "also measured. The nested parens and the comma inside them sit at depth 1 and are ignored, and 'paid' is a literal whose contents never become a token."
+      },
+      {
+        "in": "SELECT status, count(*) FROM orders GROUP BY status ORDER BY status",
+        "out": "orders",
+        "why": "measured. GROUP ends the table list."
+      },
+      {
+        "in": "SELECT pg_sleep(0.5)",
+        "out": null,
+        "why": "measured, and the one statement in the fixture with no FROM clause at all. There is no collection, so there is nothing to name — the span keeps its bare `query SELECT` name. Proves the builtin declines on a real statement rather than only on contrived ones."
+      },
+
+      {
+        "in": "SELECT EXTRACT(YEAR FROM created_at) FROM orders",
+        "out": "orders",
+        "why": "THE case for parenthesis depth, and it is not hypothetical SQL. EXTRACT's argument separator is the word FROM. Anchoring on the first FROM anywhere reports `created_at` — a COLUMN name — as the collection, confidently and wrongly, on a statement that parses fine everywhere else in this file. Only the depth-0 requirement rejects it."
+      },
+      {
+        "in": "SELECT 'shipped FROM warehouse' AS note FROM orders",
+        "out": "orders",
+        "why": "THE case for discarding literal contents, and the one that makes this builtin safe to put in identity. The literal holds a convincing FROM clause and sits BEFORE the real one. A scanner that tokenizes literals anchors on the fake clause and reports `warehouse` — a value out of a user-supplied string — into db.collection.name, which is kept, identity-bearing and on the wire: db.query.text's leak reappearing through the attribute built to replace it. Two shapes that LOOK equivalent and are not, both verified by planting the mutation: with the literal in a WHERE clause the real FROM is found first and the broken scanner still answers `orders`; with a comma after the alias the broken scanner declines instead, which fails this case for the wrong reason. Only this shape makes it report the leaked value."
+      },
+      {
+        "in": "SELECT id FROM orders WHERE note = 'it''s fine' AND x = 1",
+        "out": "orders",
+        "why": "the doubled-quote escape, which the scanner deliberately does NOT track. Kept as a regression case rather than a guard: because literal contents are discarded, reading 'it''s fine' as two literals consumes the same span as one, so the naive scan lands on the same answer. Differential fuzzing against a variant that did track the escape found zero disagreements over 240,000 statements, which is why that branch is not in either implementation."
+      },
+
+      {
+        "in": "SELECT * FROM orders JOIN customers ON customers.id = orders.customer_id",
+        "out": null,
+        "why": "the stated ceiling, as an assertion. Two collections, so the attribute is omitted and these spans stay indistinguishable in canonical form. Recorded as the accepted trade, not a gap to close later: a parser that answered here would be the one semconv says not to write."
+      },
+      {
+        "in": "SELECT * FROM orders LEFT JOIN customers ON customers.id = orders.customer_id",
+        "out": null,
+        "why": "join is detected as a word anywhere, so the qualifier in front of it does not matter and LEFT/RIGHT/INNER/CROSS need no enumeration of their own"
+      },
+      {
+        "in": "WITH recent AS (SELECT * FROM orders) SELECT * FROM recent",
+        "out": null,
+        "why": "a CTE. Declines on the leading word: `with` is not an operation this parse recognises, so CTEs need no separate rule."
+      },
+      {
+        "in": "SELECT * FROM (SELECT id FROM orders) t",
+        "out": null,
+        "why": "a subquery. Caught twice over — a `select` appears after position 0, and the token after FROM is `(` rather than a name."
+      },
+      {
+        "in": "INSERT INTO customers (name) SELECT name FROM staging",
+        "out": null,
+        "why": "INSERT..SELECT reads one collection and writes another, and it is why the rule is `select anywhere but the front` rather than `more than one select`. There is exactly one select here."
+      },
+      {
+        "in": "SELECT * FROM orders UNION SELECT * FROM archived_orders",
+        "out": null,
+        "why": "a set operation over two collections"
+      },
+      {
+        "in": "SELECT * FROM orders, customers",
+        "out": null,
+        "why": "the old-style join. A comma at depth 0 after the anchor is a second table."
+      },
+      {
+        "in": "SELECT * FROM orders AS o, customers AS c",
+        "out": null,
+        "why": "isolates the decision to keep `as` OUT of the clause-end set. Adding it looks harmless and tidy — it is the word that ends the name — but it would terminate the scan before the comma and report `orders` for a two-table statement."
+      },
+      {
+        "in": "SELECT * FROM orders o WHERE o.id = $1",
+        "out": "orders",
+        "why": "a bare alias is not a second table, and $1 is a pgx placeholder rather than a dollar quote — the distinction is that a dollar quote's tag is empty or a bare identifier followed by another $"
+      },
+      {
+        "in": "SELECT * FROM orders WHERE id = $$deadbeef$$",
+        "out": null,
+        "why": "a dollar-quoted literal can contain any text at all, including a well-formed FROM clause, and unlike '...' its terminator is not a fixed character. Declining the whole statement is cheaper than scanning them and errs the safe way."
+      },
+      {
+        "in": "SELECT * FROM orders; UPDATE customers SET flag = true",
+        "out": null,
+        "why": "two statements, two collections. The second is deliberately an UPDATE rather than another SELECT: with a second SELECT the subquery check already declines, so a `SELECT ...; SELECT ...` case passes whether or not the multi-statement guard exists and pins nothing. Only a trailing statement that is NOT a select isolates it."
+      },
+      {
+        "in": "SELECT * FROM orders; SELECT * FROM customers",
+        "out": null,
+        "why": "the same statement pair the obvious way. Kept because it is the shape a reader expects to see, but note it is declined by the subquery rule rather than the semicolon rule — the case above is the one holding the semicolon guard down."
+      },
+      { "in": "SELECT * FROM orders;", "out": "orders", "why": "a trailing semicolon terminates nothing that matters" },
+      {
+        "in": "SELECT * FROM orders WHERE note = 'unterminated",
+        "out": null,
+        "why": "an unterminated literal means the scanner is not reading what it thinks it is, anywhere after that point"
+      },
+
+      {
+        "in": "INSERT INTO orders (customer_id, total_cents, status) VALUES ($1, $2, $3)",
+        "out": "orders",
+        "why": "the commas here are a column list at depth 1 and a VALUES list at depth 1 — neither is a second table. VALUES also ends the scan."
+      },
+      { "in": "UPDATE orders SET status = 'paid' WHERE id = $1", "out": "orders", "why": "the table follows UPDATE directly; SET ends the list" },
+      { "in": "DELETE FROM orders WHERE id = $1", "out": "orders" },
+      {
+        "in": "INSERT orders VALUES (1)",
+        "out": null,
+        "why": "INSERT requires INTO. Without it this is not a shape we recognise, and guessing that the next word is the table is exactly the kind of inference this parse refuses."
+      },
+
+      {
+        "in": "SELECT * FROM public.orders",
+        "out": "public.orders",
+        "why": "the schema prefix is kept. Semconv's own examples for db.collection.name are \"public.users\" and \"customers\", so a qualified name is a conformant value — and dropping the prefix would collapse public.orders and audit.orders, which is discriminating power this issue exists to add."
+      },
+      {
+        "in": "SELECT * FROM \"Orders\"",
+        "out": "Orders",
+        "why": "a double-quoted identifier is a verbatim name. The quotes are delimiters and are not part of it, and its contents are never read as a keyword."
+      },
+      {
+        "in": "select * from Orders",
+        "out": "Orders",
+        "why": "keywords fold for matching, the name does not. Semconv: capture the value as provided without attempting case normalization. Lowercasing here would match Postgres's own identifier resolution and misreport every engine that does not fold, and determinism does not need it — the same code emits the same statement every run."
+      },
+
+      { "in": "BEGIN", "out": null, "why": "not one of the four statements this parse recognises" },
+      { "in": "SELECT 1", "out": null, "why": "no FROM clause, so no collection" },
+      { "in": "SELECT * FROM 42", "out": null, "why": "not identifier-shaped; the parse declines rather than emitting whatever it found" },
+      { "in": "", "out": null, "why": "declines; input dropped" }
+    ]
   }
 ]

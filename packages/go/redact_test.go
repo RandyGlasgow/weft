@@ -29,6 +29,7 @@ type fakeEvent struct {
 
 type fakeSpan struct {
 	embedded.Span
+	name       string
 	attrs      []attribute.KeyValue
 	events     []fakeEvent
 	statusCode codes.Code
@@ -39,7 +40,7 @@ type fakeSpan struct {
 func (s *fakeSpan) End(...trace.SpanEndOption)             { s.ended = true }
 func (s *fakeSpan) IsRecording() bool                      { return !s.ended }
 func (s *fakeSpan) SpanContext() trace.SpanContext         { return trace.SpanContext{} }
-func (s *fakeSpan) SetName(string)                         {}
+func (s *fakeSpan) SetName(name string)                    { s.name = name }
 func (s *fakeSpan) AddLink(trace.Link)                     {}
 func (s *fakeSpan) TracerProvider() trace.TracerProvider   { return nil }
 func (s *fakeSpan) SetAttributes(kv ...attribute.KeyValue) { s.attrs = append(s.attrs, kv...) }
@@ -80,9 +81,9 @@ type fakeTracer struct {
 	spans []*fakeSpan
 }
 
-func (t *fakeTracer) Start(ctx context.Context, _ string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
+func (t *fakeTracer) Start(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
 	cfg := trace.NewSpanStartConfig(opts...)
-	s := &fakeSpan{attrs: cfg.Attributes()}
+	s := &fakeSpan{name: name, attrs: cfg.Attributes()}
 	t.spans = append(t.spans, s)
 	return trace.ContextWithSpan(ctx, s), s
 }
@@ -244,6 +245,138 @@ func TestSpanAttributesFiltered(t *testing.T) {
 // TestAttributeTypesSurvive guards the any round-trip in filter(): a kept
 // attribute must come back as the value it went in as, not a stringified or
 // float-widened copy.
+// --- PRO-77: the derived table also names the span --------------------------
+
+const pgxScope = "github.com/exaring/otelpgx"
+
+// startQuery starts a span the way otelpgx does — name and attributes together
+// at Start — and returns the name the inner SDK actually received.
+func startQuery(t *testing.T, name string, kvs ...attribute.KeyValue) *fakeSpan {
+	t.Helper()
+	tracer, inner, _ := harness(t, pgxScope)
+	_, span := tracer.Start(context.Background(), name, trace.WithAttributes(kvs...))
+	span.End()
+	if len(inner.spans) != 1 {
+		t.Fatalf("expected 1 inner span, got %d", len(inner.spans))
+	}
+	return inner.spans[0]
+}
+
+// TestQuerySpanNameGainsTable is PRO-77's UI half. The names and statements are
+// the ones measured off a live run, not invented: otelpgx defaults
+// prefixQuerySpanName to true, so the incoming names carry `query `/`prepare `.
+func TestQuerySpanNameGainsTable(t *testing.T) {
+	sql := "SELECT id, customer_id, total_cents, status FROM orders ORDER BY id LIMIT 20"
+
+	for _, tc := range []struct {
+		label string
+		name  string
+		kvs   []attribute.KeyValue
+		want  string
+	}{
+		{
+			label: "query span gains the derived table",
+			name:  "query SELECT",
+			kvs:   []attribute.KeyValue{attribute.String("db.query.text", sql)},
+			want:  "query SELECT orders",
+		},
+		{
+			label: "prepare span gains it too, and keeps its own prefix",
+			name:  "prepare SELECT",
+			kvs:   []attribute.KeyValue{attribute.String("db.query.text", sql)},
+			want:  "prepare SELECT orders",
+		},
+		{
+			// The bound, from the naming side. A statement naming no collection
+			// leaves the name exactly as the instrumentation set it.
+			label: "a declined parse leaves the name alone",
+			name:  "query SELECT",
+			kvs:   []attribute.KeyValue{attribute.String("db.query.text", "SELECT pg_sleep(0.5)")},
+			want:  "query SELECT",
+		},
+		{
+			label: "a joined statement is declined, not guessed at",
+			name:  "query SELECT",
+			kvs: []attribute.KeyValue{attribute.String("db.query.text",
+				"SELECT * FROM orders JOIN customers ON customers.id = orders.customer_id")},
+			want: "query SELECT",
+		},
+		{
+			// otelpgx's CopyFrom path sets the attribute itself and has already
+			// named the span with it. Appending would produce `copy_from x x`.
+			label: "a collection the instrumentation set itself is not appended",
+			name:  "copy_from orders",
+			kvs:   []attribute.KeyValue{attribute.String("db.collection.name", "orders")},
+			want:  "copy_from orders",
+		},
+		{
+			label: "a span with no query text is untouched",
+			name:  "pool.acquire",
+			kvs:   []attribute.KeyValue{attribute.String("db.system.name", "postgresql")},
+			want:  "pool.acquire",
+		},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			span := startQuery(t, tc.name, tc.kvs...)
+			if span.name != tc.want {
+				t.Errorf("span name = %q, want %q", span.name, tc.want)
+			}
+		})
+	}
+}
+
+// TestQueryTextNeverReachesTheSpan is the privacy half, and it is the reason the
+// naming above is allowed to exist at all: the parse reads a statement carrying a
+// literal, and only the table survives.
+func TestQueryTextNeverReachesTheSpan(t *testing.T) {
+	span := startQuery(t, "query SELECT", attribute.String("db.query.text",
+		"SELECT id FROM orders WHERE ssn = '000-00-1234'"))
+
+	if _, ok := span.attr("db.query.text"); ok {
+		t.Error("db.query.text reached the span — the derive input must be dropped")
+	}
+	table, ok := span.attr("db.collection.name")
+	if !ok {
+		t.Fatal("db.collection.name missing — the derive did not run")
+	}
+	if table.AsString() != "orders" {
+		t.Errorf("db.collection.name = %q, want %q", table.AsString(), "orders")
+	}
+	for _, kv := range span.attrs {
+		if strings.Contains(kv.Value.AsString(), "000-00-1234") {
+			t.Errorf("the literal survived on %s", kv.Key)
+		}
+	}
+	if strings.Contains(span.name, "000-00-1234") {
+		t.Errorf("the literal survived in the span name %q", span.name)
+	}
+}
+
+// TestPrepareAndQuerySpansStayDistinguishable is why the name is APPENDED rather
+// than rebuilt as `<OP> <table>`.
+//
+// otelpgx gives a prepare span an attribute set identical to its query span's
+// once pgx.prepare_stmt.name is dropped, so after PRO-77 their identity
+// projections are equal too. The span name is the only thing left telling the
+// canonicalizer they are different work. Rebuilding both as `SELECT orders`
+// would erase that — closing one gap by opening a wider one.
+func TestPrepareAndQuerySpansStayDistinguishable(t *testing.T) {
+	sql := "SELECT count(*) FROM orders"
+	query := startQuery(t, "query SELECT", attribute.String("db.query.text", sql))
+	prepare := startQuery(t, "prepare SELECT", attribute.String("db.query.text", sql))
+
+	if query.name == prepare.name {
+		t.Fatalf("query and prepare spans both named %q — the canonicalizer cannot tell them apart", query.name)
+	}
+	// Both must still have gained the table; staying distinct by failing to
+	// derive would pass the check above for the wrong reason.
+	for _, s := range []*fakeSpan{query, prepare} {
+		if !strings.HasSuffix(s.name, " orders") {
+			t.Errorf("span %q did not gain the table", s.name)
+		}
+	}
+}
+
 func TestAttributeTypesSurvive(t *testing.T) {
 	tracer, inner, _ := harness(t, "github.com/exaring/otelpgx")
 

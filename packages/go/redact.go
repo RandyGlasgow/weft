@@ -62,6 +62,10 @@ const (
 	attrExceptionMessage = "exception.message"
 	attrExceptionStack   = "exception.stacktrace"
 	stackTraceLimitBytes = 2048 // matches the SDK's own recordStackTrace
+
+	// attrDBCollectionName is the one derive target that also names a span.
+	// See nameWithCollection.
+	attrDBCollectionName = "db.collection.name"
 )
 
 // DriftHandler receives contract drift observed while redacting. Default-deny
@@ -130,10 +134,14 @@ type redactingTracer struct {
 func (t *redactingTracer) Start(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
 	cfg := trace.NewSpanStartConfig(opts...)
 
+	in := cfg.Attributes()
+	filtered := t.filterAttrs(in)
+	name = nameWithCollection(name, in, filtered)
+
 	// Rebuilt rather than appended to: WithAttributes accumulates, so handing
 	// the SDK the original options plus a filtered set would ship both.
 	rebuilt := []trace.SpanStartOption{
-		trace.WithAttributes(t.filterAttrs(cfg.Attributes())...),
+		trace.WithAttributes(filtered...),
 		trace.WithSpanKind(cfg.SpanKind()),
 	}
 	if ts := cfg.Timestamp(); !ts.IsZero() {
@@ -213,7 +221,65 @@ func (t *redactingTracer) filterLinks(links []trace.Link) []trace.Link {
 	return out
 }
 
-// toKeyValue rebuilds a derived value. Both builtins return strings today; the
+// nameWithCollection appends a DERIVED collection name to a span's name.
+//
+// PRO-68 decided span naming belongs at the instrumentation layer, and PRO-77
+// gave the contract the table to name it with. One parse, two consumers: the
+// canonicalizer reads db.collection.name as an identity attribute, and Jaeger
+// and every third-party UI read the span name. Both come from the same derive,
+// so they cannot disagree.
+//
+// # Appending rather than rebuilding as `<OP> <table>`
+//
+// The issue specified `<OP> <table>`, which is also semconv's canonical shape.
+// Measured against a live run, that is the wrong move here. otelpgx defaults
+// prefixQuerySpanName to true, so the real names are `query SELECT` and
+// `prepare SELECT` — 155 and 34 spans respectively — and rebuilding them as
+// `SELECT orders` collapses both to one string. Prepare spans already carry an
+// identity set byte-identical to a query span's, so their NAME is the only thing
+// telling the canonicalizer they are different work; erasing it makes them fully
+// indistinguishable, which is strictly worse than the gap this issue set out to
+// close. Appending adds information and never overrides what the instrumentation
+// chose:
+//
+//	query SELECT   -> query SELECT orders
+//	prepare SELECT -> prepare SELECT orders
+//	query SELECT   -> query SELECT          (pg_sleep — the parse declined)
+//
+// # Why only a name the CONTRACT derived
+//
+// otelpgx's CopyFrom path sets db.collection.name itself and already names that
+// span `copy_from <table>`. Appending there would produce `copy_from x x`. So a
+// value present on the way in is left alone: this function only ever reports
+// something the span did not already say.
+//
+// # The ceiling
+//
+// Start only. otelpgx sets db.query.text at Start on every path that has one —
+// query, prepare and batch — so nothing we instrument needs more. Doing it at
+// SetAttributes as well would mean carrying the current name as mutable state on
+// every span, because the trace API has no getter for it and spans must stay
+// safe for concurrent use. That is a real cost on every span in the process for
+// a case no instrumentation here exercises, so it is not paid. Instrumentation
+// that sets db.query.text after Start gets the attribute and keeps its original
+// name.
+func nameWithCollection(name string, in, out []attribute.KeyValue) string {
+	for _, kv := range in {
+		if string(kv.Key) == attrDBCollectionName {
+			return name
+		}
+	}
+	for _, kv := range out {
+		if string(kv.Key) == attrDBCollectionName {
+			if table := kv.Value.AsString(); table != "" {
+				return name + " " + table
+			}
+		}
+	}
+	return name
+}
+
+// toKeyValue rebuilds a derived value. Every builtin returns a string today; the
 // other cases exist so a future builtin returning a number is not silently
 // stringified.
 func toKeyValue(key string, value any) attribute.KeyValue {

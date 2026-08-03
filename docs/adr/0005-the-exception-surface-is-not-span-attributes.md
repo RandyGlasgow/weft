@@ -102,6 +102,12 @@ named but did not design:
   `db.namespace` is load-bearing for identity until PRO-77 lands
   `db.collection.name`.
 
+  > **Superseded in part by ADR-0006.** PRO-77 landed `db.collection.name` and
+  > revisited this as it was asked to. `db.namespace` is still **kept**, but it
+  > is no longer **identity-bearing**: it is deployment-specific, and it was
+  > constant across every span in the measured run. The `user.name` ratification
+  > stands.
+
 **The collector is a drop-only enforcement, generated from the contract.**
 `scripts/gen-collector-config.mjs` emits a `keep_keys` allowlist per context.
 OTTL can delete an attribute but cannot run a derive builtin, so derived values

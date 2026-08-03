@@ -45,10 +45,10 @@
     "db.system.name": { "disposition": "keep", "identity": true, "status": "required" },
     "db.namespace": {
       "disposition": "keep",
-      "identity": true,
+      "identity": false,
       "status": "required",
-      "issue": "PRO-65",
-      "note": "PRO-65 asked this issue to ratify or overrule rather than inherit silently. Ratified: kept, and kept in identity. It is infrastructure disclosure — a database name — not user data, so the cost of keeping it is a different order from client.address. And it is load-bearing until PRO-77: with db.query.text dropped it is one of the few attributes still discriminating query spans at all. Revisit when db.collection.name exists, at which point the identity case for it weakens considerably."
+      "issue": "PRO-77",
+      "note": "PRO-65 ratified this as identity-bearing and asked PRO-77 to revisit it once db.collection.name existed. Revisited, and overruled: it is out of identity now. Two reasons, and the second is the real one. It discriminates nothing — measured over a live run, all 189 otelpgx spans carry the same value, so it adds a constant to every hash. And it is deployment-specific: a production database is not called `demo`, so keeping it in identity makes the golden forest fail on a difference that is not one. That is precisely the argument that already put server.address and url.scheme outside identity, and identity.test.mjs asserts all three together. Still kept on the wire — it is infrastructure disclosure rather than user data, and it is worth having when reading a trace by hand."
     },
     "db.operation.name": { "disposition": "keep", "identity": true, "status": "required" },
 
@@ -57,7 +57,7 @@
       "identity": true,
       "status": "derived",
       "issue": "PRO-77",
-      "note": "The attribute that restores discriminating power to query spans. otelpgx v0.11.1 emits it only on CopyFrom, never on the query path, so nothing produces it yet — every query span currently hashes identically and the canonical forest records only how many queries ran, not which."
+      "note": "The attribute that restores discriminating power to query spans, and after PRO-77 the ONLY one that does — db.system.name, db.operation.name and user.name are constant across a run, and db.namespace was moved out of identity in the same pass. Derived by the sql-table builtin from db.query.text, which is dropped. status is derived and must stay that way: derive targets are outputs, the run audit is structurally blind to them, and validate() rejects anything else. Omitted whenever the parse declines — joins, CTEs, subqueries — so multi-table query spans remain indistinguishable in canonical form. That ceiling is deliberate and is documented on the builtin."
     },
     "db.query.text": {
       "disposition": "derive",
@@ -66,13 +66,13 @@
       "identity": false,
       "status": "required",
       "issue": "PRO-77",
-      "note": "Simultaneously the worst leak on the board (raw SQL with literals) and the only input to db.collection.name. derive does both jobs: the raw text never reaches the wire, the derived table name does. required, not planned — the attribute is emitted today; it is the sql-table builtin that does not exist yet, which is reported as unimplemented-rule drift, and until it lands the input is dropped rather than leaked."
+      "note": "Simultaneously the worst leak on the board (raw SQL with literals) and the only input to db.collection.name. derive does both jobs: the raw text never reaches the wire, the derived table name does. The identity flag belongs on the target, never here — raw SQL is never identity and the table derived from it always is, which is the case validate() enforces for every derive input."
     },
     "pgx.prepare_stmt.name": {
       "disposition": "drop",
       "identity": false,
       "status": "optional",
-      "note": "An opaque pgx statement-cache hash. Its cardinality tracks statement text and it has no debugging value once db.collection.name exists."
+      "note": "An opaque pgx statement-cache hash. Its cardinality tracks statement text and it has no debugging value now that db.collection.name exists."
     },
     "pgx.rows_affected": {
       "disposition": "keep",
