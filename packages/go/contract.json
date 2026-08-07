@@ -38,6 +38,27 @@
       "identity": false,
       "status": "optional",
       "note": "Routinely carries secrets passed as flags."
+    },
+    "weft.clock.offset_ns": {
+      "disposition": "keep",
+      "identity": false,
+      "status": "optional",
+      "issue": "PRO-66",
+      "note": "Nanoseconds added to every span in this batch to move a client clock onto the collector's. Set by the collector at ingest, never by an SDK, and absent on batches that carried no send-time — which is why it is optional rather than required. Kept because correction is the kind of thing you need to be able to audit after the fact: subtracting it from a stored timestamp recovers exactly what the client reported, which is what makes a wrong correction diagnosable rather than merely suspected. identity:false is not a close call — it is a different number on every batch, so identity:true would give every interaction its own canonical forest and the determinism gate would never pass again."
+    },
+    "weft.clock.client_sent_unix_nano": {
+      "disposition": "drop",
+      "identity": false,
+      "status": "optional",
+      "issue": "PRO-66",
+      "note": "The client's own clock reading at export, lifted off the request header so OTTL can do arithmetic on it. Intermediate: once the offset exists this is recoverable as receipt - offset, and it is the less useful of the two to read. Dropped rather than kept so the stored resource carries the correction, not the scaffolding that produced it."
+    },
+    "weft.clock.client_rtt_ns": {
+      "disposition": "drop",
+      "identity": false,
+      "status": "optional",
+      "issue": "PRO-66",
+      "note": "A recent client-to-collector round trip, reported by the client so ingest can subtract half of it and stop charging one-way export latency to the clock. Scaffolding like client_sent_unix_nano and dropped for the same reason: it is an input to the offset, and the offset is what is worth storing. Absent on a client's first export, so every statement that reads it is guarded."
     }
   },
 

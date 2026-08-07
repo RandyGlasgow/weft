@@ -6,7 +6,7 @@
   "scripts": {
     "//": "Deliberately NOT named `test`: this needs a live stack, and `pnpm -r test` must stay runnable without Docker. Run it via `make test-e2e`.",
     "test": "node identity.test.mjs && node canonical.test.mjs",
-    "test:e2e": "node abandonment.test.mjs && node interaction-root.test.mjs && node redaction.test.mjs && node determinism.test.mjs"
+    "test:e2e": "node abandonment.test.mjs && node interaction-root.test.mjs && node redaction.test.mjs && node skew.test.mjs && node determinism.test.mjs"
   },
   "devDependencies": {
     "playwright": "1.62.1"

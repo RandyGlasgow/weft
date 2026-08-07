@@ -20,7 +20,7 @@
  */
 import { chromium } from "playwright";
 import { canonicalize, timingViolations, WARMUP_BOUND } from "./canonical.mjs";
-import { offset, readUntil } from "./sink.mjs";
+import { readUntil, settledOffset } from "./sink.mjs";
 import { contract } from "@weft/contract/fixtures";
 
 const c = await contract();
@@ -59,7 +59,10 @@ const check = (ok, label, detail = "") =>
 
 console.log(`\ndriving ${RUNS} identical interactions (WEFT_RUNS to change)\n`);
 
-const from = await offset();
+// Not a bare offset: the previous test in the suite is still landing spans for
+// seconds after it exits. See settledOffset — a plain offset here counted 109
+// interactions out of 100 driven.
+const from = await settledOffset();
 const browser = await chromium.launch();
 const page = await browser.newPage();
 await page.goto(WEB, { waitUntil: "load" });
@@ -199,15 +202,18 @@ check(
 // exceeds the real network latency the gap goes negative, which is how 3 of 159
 // pairs came to show a child starting up to 0.20 ms before its parent.
 //
-// That is PRO-66's skew correction, and it is unbuilt. Asserting the invariant
-// against uncorrected timestamps would need a threshold, and a threshold here is
-// exactly what this issue refuses: it would turn a correctness gate into a
-// tuning exercise and would drift out of calibration with the clocks. So the
-// cross-process gap is REPORTED every run and not judged. The gate says what it
-// did not check rather than checking it with a number nobody can defend.
+// PRO-66's skew correction is now built, and it did NOT earn this assertion.
+// The reason changed rather than went away: a corrected timestamp is an
+// estimate, and its error — measured at up to ~12 ms per pair, from a ~23 ms
+// spread in the per-batch offsets — is larger than the 2-8 ms gap the invariant
+// would be resolving. Both candidate assertions flaked. See ADR-0008.
 //
-// Landing PRO-66 is what earns the assertion. The distribution printed here is
-// the before-measurement it will be judged against.
+// So the cross-process gap is still REPORTED here and not judged, and these
+// spans are the UNCORRECTED ones by design: this file reads the raw sink, which
+// records what the SDKs emitted. `skew.test.mjs` drives the corrected sink and
+// reports the same distribution after correction. The pair of numbers is the
+// point — this one is what the clocks did, that one is what correction made of
+// them.
 
 console.log("\n4. timing invariants");
 
@@ -239,7 +245,7 @@ for (const f of forests) {
 }
 const negative = crossGaps.filter((g) => g < 0);
 console.log(
-  `  ---- cross-process start gaps, UNCORRECTED — reported, not asserted (PRO-66):\n` +
+  `  ---- cross-process start gaps, UNCORRECTED — reported, not asserted (ADR-0008):\n` +
     `       ${crossGaps.length} pairs, ${negative.length} negative` +
     (crossGaps.length
       ? `, range ${Math.min(...crossGaps).toFixed(2)}..${Math.max(...crossGaps).toFixed(2)} ms`
