@@ -22,6 +22,16 @@ count does not move when click listeners are added.
 Both need a live stack. Run with `make test-e2e`; they are deliberately outside
 `make test`, which must stay runnable without Docker.
 
+**CI runs all of it** — `.github/workflows/ci.yml`, added in PRO-63. Two jobs: a
+Docker-free `check` (Go tests, contract conformance, the canonicalizer's own
+properties, the generated collector block, the layer lint), and an `e2e` job
+gated on it that builds the stack and runs `make test-e2e` at the default
+`WEFT_RUNS=100`. The `needs:` ordering encodes the instruction below about
+reading `canonical.test.mjs` first: a broken instrument should not cost fifteen
+minutes to be reported as "the SDK is non-deterministic". The e2e job uploads the
+sink and the compose logs on failure, because a red determinism gate is
+uninterpretable without the spans it was computed from.
+
 `identity.test.mjs` (PRO-73) — the identity half of the span contract, and the
 exception to the rule above: it is a pure function over checked-in JSON, needs no
 stack, and runs in `make test`.
@@ -107,6 +117,49 @@ Three things it is worth knowing before changing any of it:
   The *duration* half of the invariant is asserted across the boundary, because a
   duration is a difference of two readings from one clock and skew cancels out.
 
+## What mutual equality cannot see (PRO-63)
+
+Mutual equality is a **relative** claim — the 100 runs agree with each other — and
+it is silent about what they agree on. A regression that hits every run the same
+way produces 100 identical forests and walks straight past it. That is not a
+theoretical gap; it was measured. Deleting the fixture's `SELECT pg_sleep(0.5)`
+and rebuilding, then running the gate, leaves §2 **green** on 6 runs that had all
+lost the slow branch. The same is true of `pg_sleep(0.5)` → `pg_sleep(0)`.
+
+So `determinism.test.mjs` also carries the absolute claims, in §1 and §3. The
+rule for which section something belongs in: **§2 if it compares runs, §1 or §3 if
+it would still be checkable with `RUNS=1`.**
+
+- **§1 — the population is exactly what was driven.** N traces, each
+  single-rooted, no stranded roots, nothing carrying `weft.abandoned` or
+  `weft.truncated`. The stranded-root check reads the whole slice rather than
+  `forests`, and that is the assertion rather than a detail: the grouping step
+  above it keeps only traces containing an interaction root, so a backend trace
+  with no interaction above it was being discarded by the very step meant to
+  notice it.
+- **§3 — the forest they agree on is the real one.** The slow branch runs exactly
+  once under `GET /api/analytics`, and is the slowest of the three fan-out
+  branches. Two assertions rather than one because they fail for different
+  reasons: deleting the query breaks the first, making it fast breaks only the
+  second, and each mutation leaves the other green.
+
+**The slow query is identified structurally, and has to be.** `db.query.text`
+never reaches the sink — PRO-65's default-deny allowlist drops it — so there is
+no `pg_sleep` text to match on, and a probe that looked for it found zero spans
+in a run where all twelve sleeps had happened. What identifies it is the *absence*
+of a derived table: PRO-77 derives `db.collection.name` from the SQL, and
+`SELECT pg_sleep(0.5)` has no FROM clause, so it is the only tableless query span
+in the interaction. That is indirect, and deliberately commented as such — if
+PRO-77's parser ever learns to name tableless queries, this is what goes red.
+
+**The slice ends when `readUntil`'s predicate is satisfied, so pollution that
+arrives later is invisible.** Worth knowing before writing another assertion here
+or trying to reproduce a failure. Two mutation attempts passed for exactly this
+reason before being re-aimed: a `curl` issued after the last interaction settled,
+and an interaction abandoned at the very end of the drive, both landed after the
+read window had closed. Injecting either mid-drive turned the gate red
+immediately. This is a property of the whole gate, not of the new assertions.
+
 `skew.test.mjs` is the other half of that picture. This file reads the raw sink
 and prints what the clocks did; that one drives `?skewMs=3000`, reads
 `spans-corrected.jsonl`, and prints what correction made of it. Its own
@@ -120,6 +173,33 @@ applied backwards.
 assertion about what canonical identity contains — and should outlive the
 canonicalizer rather than be folded into it.
 
-The three older end-to-end tests still carry their own sink readers rather than
-importing `sink.mjs`. Deliberate: rewriting three working tests changes their
-evidence, and that is not this issue's to do.
+## The three older tests: own readers, shared offsets
+
+`abandonment`, `interaction-root` and `redaction` predate `sink.mjs` and still
+carry their own reader. That stays deliberate — rewriting three working tests
+changes the evidence they produce, which is not something to do casually.
+
+**Their offsets are a different question, and all three were wrong.** Each took a
+bare byte offset: `readFile(SINK).length` at the moment it started driving. A
+bare offset isolates a run from what came *before* it in the file and does
+nothing about what is still in flight, and `relay-go` keeps writing for ~5 s
+after a driver has finished. On a warm stack the timing hid it. On a cold one, in
+suite order, it did this (PRO-63, measured):
+
+- `abandonment` bled its own abandoned run into the completed run it uses as the
+  control — 8 browser spans where it expected 4, reporting *"completed run still
+  exports all 3 fetch spans — saw 6"*.
+- `interaction-root` bled `abandonment`'s trailing interaction into its first
+  case — *"exactly 1 interaction root — saw 2"*, *"3 fetch spans — saw 6"*, two
+  browser trace ids.
+
+Every one of those messages names the property its own issue exists to defend, so
+each test accused the SDK of precisely the defect it was written to prove absent.
+All three now call `settledOffset()` from `sink.mjs` and nothing else from it.
+`skew.test.mjs` and `determinism.test.mjs` were written after `sink.mjs` and
+already did.
+
+This mattered because **CI always starts cold.** The suite was green locally and
+red on the runner, in files nobody had touched — which is the failure mode a
+determinism gate is least able to survive, since "the trace shape changed between
+runs" is indistinguishable from what it is built to report.

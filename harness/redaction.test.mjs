@@ -25,6 +25,9 @@ import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import { contract as loadContract } from "@weft/contract/fixtures";
 import { ruleFor } from "@weft/contract";
+// Offset timing only — this file keeps its own reader, like the other two
+// pre-PRO-74 end-to-end tests.
+import { settledOffset } from "./sink.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SINK = resolve(HERE, "../infra/local-stack/sink/spans.jsonl");
@@ -124,7 +127,14 @@ const payloadIn = (value) => PAYLOAD.filter((p) => JSON.stringify(value).include
 
 console.log("\n1. the recovered panic that holds a full record\n");
 
-const offset = await size(SINK);
+// Settled on the raw sink, then a plain size for the redacted one. The wait is
+// what matters and one is enough: both files are written by the same collector
+// pipeline, so once the raw sink has been quiet for longer than relay-go's batch
+// delay, the redacted sink is quiet too. A bare offset here inherits the
+// still-arriving tail of interaction-root.test.mjs, which runs immediately
+// before this file, and the audit section below reads EVERY span from this
+// offset — so those strays would be audited as if this test had produced them.
+const offset = await settledOffset(SINK);
 const redactedOffset = await size(SINK_REDACTED);
 
 const response = await fetch(`${API}/api/patient`);

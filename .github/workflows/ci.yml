@@ -1,0 +1,153 @@
+# CI (PRO-63).
+#
+# This repo carried a determinism gate for several sessions with nothing to run
+# it. "CI assertion: 100 identical trees" is the issue title and there was no CI,
+# which makes the gate a thing people remember to run rather than a gate.
+#
+# Two jobs, split by whether they need Docker, because the split decides how fast
+# the common failure is reported:
+#
+#   check  — pure. Go tests, the contract conformance suite, the canonicalizer's
+#            own properties, the generated collector block, the layer lint. Under
+#            two minutes, and it catches the instrument being broken.
+#   e2e    — builds the stack and drives a real browser through it. Slow. Its
+#            failures are only interpretable once `check` is green, which is why
+#            `needs: check` is set: a broken canonicalizer reads at the gate as
+#            "the SDK is non-deterministic", and paying fifteen minutes to be
+#            told that is worse than being told nothing.
+#
+# That ordering is the same instruction harness/README.md gives a human reading a
+# red gate — read canonical.test.mjs first — encoded so CI cannot ignore it.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # The gate is a flake detector, so a scheduled run on an untouched main is
+  # evidence in its own right: a red nightly with no commits behind it means the
+  # non-determinism is in the stack rather than in a change.
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+# A determinism gate is not worth running twice on the same ref, but never
+# cancel main or the nightly — those runs are the baseline everything else is
+# read against.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: check (no docker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      # No version pinned here on purpose: with no `version` input this action
+      # reads `packageManager` from package.json, so CI cannot drift from the
+      # manifest the Docker images build with. That drift is not hypothetical —
+      # an install run with pnpm 8 against this repo rewrites pnpm-lock.yaml from
+      # lockfileVersion 9.0 down to 6.0, which is 1500 lines of diff wrapped
+      # around a real change in resolution.
+      #
+      # It also has to come BEFORE setup-node, because `cache: pnpm` needs a pnpm
+      # on PATH to locate the store. `corepack enable` in this slot does not
+      # survive setup-node swapping the Node install out from under its shims.
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: pnpm
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache-dependency-path: |
+            packages/go/go.sum
+            fixtures/relay-go/go.sum
+
+      # --frozen-lockfile is the assertion, not the install strategy: it fails
+      # rather than silently resolving if the lockfile and the manifests have
+      # come apart.
+      - run: pnpm install --frozen-lockfile
+
+      # Tier boundaries. Cheap, and it is the check most likely to be broken by a
+      # change that looks unrelated. PRO-69 owns the ee/ licensing half of this;
+      # the script already enforces both rules, so wiring it here does that
+      # ticket's CI half as a side effect rather than by taking its scope.
+      - run: make layers
+
+      - run: make lint
+      - run: make test
+
+  e2e:
+    name: e2e + determinism gate
+    needs: check
+    runs-on: ubuntu-latest
+    # The gate drives 100 interactions at roughly 1.6 s each, plus the image
+    # builds and the collector's batch delays. Generous rather than tight: a
+    # timeout that trips on a slow runner reports as a determinism failure, which
+    # is the one wrong answer this job can give.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      # Chromium only. The harness launches `chromium` explicitly and the other
+      # two engines are several minutes of download for nothing.
+      - run: pnpm --filter @weft/harness exec playwright install --with-deps chromium
+
+      # --wait blocks until every service with a healthcheck is healthy. postgres
+      # and web have one; relay-go cannot (see docker-compose.yml) and is polled
+      # below.
+      - name: Bring up the stack
+        run: docker compose -f infra/local-stack/docker-compose.yml up -d --build --wait
+
+      # The published port, not the container network — this is the address the
+      # harness drives, so it is the one worth proving. A stack that never
+      # becomes ready has to fail HERE, with logs, rather than fifteen minutes
+      # later as "the SDK is non-deterministic".
+      - name: Wait for relay-go
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fsS http://localhost:8080/healthz > /dev/null; then
+              echo "relay-go ready after ${i}s"; exit 0
+            fi
+            sleep 1
+          done
+          echo "relay-go never became ready"; exit 1
+
+      # WEFT_RUNS is deliberately not set. The default is 100 and that is the
+      # number in the issue title; overriding it here would quietly make CI a
+      # weaker gate than the one a developer runs locally.
+      - name: Determinism gate
+        run: make test-e2e
+
+      # Always: a red gate is exactly when the collector and relay-go logs are
+      # worth having, and the sink is the evidence the assertions were computed
+      # from. Without this a CI failure can only be reproduced by guessing.
+      - name: Collect evidence
+        if: always()
+        run: |
+          mkdir -p /tmp/evidence
+          docker compose -f infra/local-stack/docker-compose.yml logs --no-color > /tmp/evidence/compose.log 2>&1 || true
+          cp infra/local-stack/sink/*.jsonl /tmp/evidence/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-evidence
+          path: /tmp/evidence
+          retention-days: 7
+
+      - name: Tear down
+        if: always()
+        run: docker compose -f infra/local-stack/docker-compose.yml down -v --remove-orphans

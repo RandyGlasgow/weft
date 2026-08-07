@@ -20,6 +20,11 @@ import { chromium } from "playwright";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
+// The one thing this file borrows from the shared reader. Its own reader stays —
+// see the note at the bottom of harness/README.md — but the *offset* is a
+// different question from how a span is parsed, and getting it wrong is what
+// made this file red on a cold stack. See `run()`.
+import { settledOffset } from "./sink.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SINK = resolve(HERE, "../infra/local-stack/sink/spans.jsonl");
@@ -102,8 +107,6 @@ async function readSink(fromOffset) {
   return spans;
 }
 
-const offset = () => readFile(SINK, "utf8").then((s) => s.length);
-
 /**
  * Read the sink until it contains what the assertion needs, or time out.
  *
@@ -145,7 +148,20 @@ const pathOf = (s) => attrs(s)[ATTR_ROUTE] ?? attrs(s)[ATTR_PAGE];
  * is a race — measured in PRO-61 and left for this issue to fix.
  */
 async function run(fn, { settle = true, until = hasInteractionRoot } = {}) {
-  const from = await offset();
+  // Settled, not bare. A plain byte offset only isolates this run from what came
+  // BEFORE it in the file; it does nothing about spans still in flight, and
+  // `relay-go`'s BatchSpanProcessor keeps writing for ~5 s after a driver has
+  // finished. That is not theoretical here — on a COLD stack this file read the
+  // trailing interaction of `abandonment.test.mjs`, which runs immediately before
+  // it in the suite, and reported "exactly 1 interaction root — saw 2", "3 fetch
+  // spans — saw 6" and two browser trace ids. Every one of those failures names
+  // the property PRO-62 exists to defend, so the test accused the SDK of the
+  // defect it was written to prove absent.
+  //
+  // It passed on a warm stack and only ever failed cold, which is the condition
+  // CI starts in every time — so this was a green suite locally and a red one on
+  // the runner, in a file nobody had touched.
+  const from = await settledOffset();
   const browser = await chromium.launch();
   const page = await browser.newPage();
   const warnings = [];

@@ -20,6 +20,16 @@ services:
     # passes -v) is what actually discards it.
     volumes:
       - ../../fixtures/db:/docker-entrypoint-initdb.d:ro
+    # `-h 127.0.0.1` is the load-bearing flag, not decoration. The entrypoint
+    # runs the initdb scripts above against a TEMPORARY server that listens on
+    # the unix socket ONLY, so a socket-based `pg_isready` reports ready while
+    # `fixtures/db` is still being applied — the exact window this is supposed to
+    # close. TCP does not open until initialisation has finished.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d demo"]
+      interval: 2s
+      timeout: 3s
+      retries: 45
 
   jaeger:
     image: jaegertracing/jaeger:latest
@@ -52,9 +62,20 @@ services:
       OTEL_EXPORTER_OTLP_ENDPOINT: collector:4317
       DATABASE_URL: postgres://postgres:dev@postgres:5432/demo?sslmode=disable
       PORT: "8080"
+    # `service_healthy` rather than a bare list: pgxpool connects lazily, so
+    # relay-go starts happily against a database that is still seeding and the
+    # failure surfaces later as a query error inside a span — an SDK-shaped
+    # symptom for an infrastructure cause. The collector needs no condition; a
+    # span emitted before it is listening is retried by the exporter.
     depends_on:
-      - postgres
-      - collector
+      postgres:
+        condition: service_healthy
+      collector:
+        condition: service_started
+    # No healthcheck: this image is debian-slim with no HTTP client in it, and
+    # adding curl to a fixture image to satisfy compose is the wrong trade. CI
+    # polls GET /healthz from the runner instead, which is a better test anyway —
+    # it exercises the published port the harness actually drives.
 
   web:
     # Repo root, because fixtures/web resolves @weft/browser through the pnpm
@@ -69,3 +90,12 @@ services:
       VITE_API_URL: http://localhost:8080
     depends_on:
       - relay-go
+    # Vite binds the port well before it has finished its first dependency
+    # optimisation pass, so "the port is open" is not "the page loads". Fetching
+    # the document is. busybox wget is already in node:20-alpine — nothing added
+    # to the image for this.
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:5173/ || exit 1"]
+      interval: 2s
+      timeout: 3s
+      retries: 45

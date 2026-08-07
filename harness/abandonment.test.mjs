@@ -19,6 +19,9 @@ import { chromium } from "playwright";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
+// Offset timing only — this file keeps its own reader. See the note at the end
+// of harness/README.md for why the split is deliberate.
+import { settledOffset } from "./sink.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SINK = resolve(HERE, "../infra/local-stack/sink/spans.jsonl");
@@ -188,7 +191,14 @@ check(
 // nondeterministic attribute set. Let the fan-out finish, wait past the 300ms
 // observer window so every span has ended on its own, then leave.
 
-const offset2 = (await readFile(SINK, "utf8")).length;
+// Settled, not bare. The abandoned run above is still landing spans when this
+// line is reached — its `/api/analytics` request is still running server-side and
+// relay-go batches for 5 s — so a plain byte offset puts the run we just
+// abandoned inside the slice we are about to call "clean". Measured on a cold
+// stack: 8 browser spans instead of 4, and "completed run still exports all 3
+// fetch spans — saw 6". The assertion below then reports the abandonment fix as
+// broken using evidence produced by the abandonment fix working.
+const offset2 = await settledOffset();
 const browser2 = await chromium.launch();
 const page2 = await browser2.newPage();
 await page2.goto(WEB, { waitUntil: "load" });
