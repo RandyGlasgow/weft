@@ -98,14 +98,23 @@ Three things it is worth knowing before changing any of it:
   reported beside the canonical form and never inside it — it varies by design,
   so hashing it would restore the non-determinism the collapse removes, and
   dropping it silently would blind the gate to the pool churn PRO-67 cares about.
-- **The cross-process ordering invariant is reported, not asserted.** Those
-  timestamps come from two uncorrected clocks whose offset drifts — measured
-  sliding from ~20 ms to ~0.5 ms across one 37-minute session — so 3 of 159 pairs
-  showed a child starting up to 0.20 ms before its parent. Judging that needs a
-  threshold, and a threshold is what this gate refuses. PRO-66's skew correction
-  is what earns the assertion; until then the distribution is printed every run.
+- **The cross-process ordering invariant is reported, not asserted — still, and
+  now for a better reason.** It used to be that the clocks were uncorrected.
+  PRO-66 corrects them and it is *still* not assertable: a corrected timestamp is
+  an estimate, and its error (up to ~12 ms per pair, from a ~23 ms spread in the
+  per-batch offsets) is larger than the 2-8 ms gap it would be resolving. Both
+  candidate assertions were written and both flaked. ADR-0008 has the numbers.
   The *duration* half of the invariant is asserted across the boundary, because a
   duration is a difference of two readings from one clock and skew cancels out.
+
+`skew.test.mjs` is the other half of that picture. This file reads the raw sink
+and prints what the clocks did; that one drives `?skewMs=3000`, reads
+`spans-corrected.jsonl`, and prints what correction made of it. Its own
+assertions are about the correction rather than the ordering: the strongest is a
+join across the two sink files, where `corrected - raw` must equal the batch's
+reported offset to the nanosecond. That is the only thing pinning the direction
+of the shift — everything else in that file passes happily on a correction
+applied backwards.
 
 `identity.test.mjs` is different in kind from all of it — the contract's own
 assertion about what canonical identity contains — and should outlive the

@@ -21,7 +21,7 @@ import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-http";
 import { ZoneContextManager } from "@opentelemetry/context-zone";
 import { resourceFromAttributes } from "@opentelemetry/resources";
 import { ATTR_SERVICE_NAME } from "@opentelemetry/semantic-conventions";
-import { W3CTraceContextPropagator } from "@opentelemetry/core";
+import { W3CTraceContextPropagator, hrTime } from "@opentelemetry/core";
 import { registerInstrumentations } from "@opentelemetry/instrumentation";
 import { FetchInstrumentation } from "@opentelemetry/instrumentation-fetch";
 import { InFlightSpanTracker, registerTeardownHandlers } from "./teardown";
@@ -154,6 +154,77 @@ export interface TracingHandle {
 }
 
 /**
+ * This client's clock, right now, as unix nanoseconds — read from the same
+ * source the SDK times spans with (PRO-66).
+ *
+ * `hrTime()` is `performance.timeOrigin + performance.now()`, which is exactly
+ * how OTel derives a span's start. Reading the same source is the point: the
+ * offset the collector computes is only meaningful if the send-time and the
+ * span timestamps it corrects are in one frame. `Date.now()` is a second,
+ * separate clock in the browser and can disagree with this one by milliseconds.
+ *
+ * Formatted from the `[seconds, nanoseconds]` pair rather than via
+ * `hrTimeToNanoseconds`, which returns a `number`: unix nanoseconds are ~1.8e18,
+ * past the 2^53 where a double stops being exact, and silently rounding the
+ * quantity a correction is computed from is not a good trade for one less line.
+ */
+function sentAtUnixNano(): string {
+  const [seconds, nanos] = hrTime();
+  return `${seconds}${String(nanos).padStart(9, "0")}`;
+}
+
+/**
+ * Watches how long this client's exports to the collector take on the wire, so
+ * the next one can report it (PRO-66).
+ *
+ * The collector subtracts half of that from the offset it computes. Without it,
+ * `receipt - sent` charges the whole one-way export latency to the clock and
+ * every corrected span lands late by it — measured here, a 7.8-11.9 ms round
+ * trip against a true parent-to-child gap of the same order, which is enough to
+ * put a parent after the child it caused.
+ *
+ * Two wrong ways to measure this were tried first, and both are worth naming
+ * because each looks correct:
+ *
+ * - **Reading `performance.getEntriesByType("resource")`** returns nothing.
+ *   `@opentelemetry/instrumentation-fetch` calls `clearResourceTimings()` once
+ *   it has correlated a request, so on a page running this SDK the buffer is
+ *   permanently empty. Measured: 0 entries of any kind.
+ * - **Timing the exporter's own `export()` callback** overshoots badly. It
+ *   includes promise scheduling, the retry wrapper and the concurrency limiter,
+ *   none of which are on the wire. Measured: it reported roughly twice the real
+ *   round trip, and the collector then over-corrected by ~16 ms — turning an
+ *   under-correction into an over-correction rather than fixing anything.
+ *
+ * A `PerformanceObserver` is delivered entries as they are created, so it sees
+ * them before the instrumentation clears the buffer — verified against a live
+ * page where the buffer held 1 entry and the observer had seen every export.
+ * `duration` is `responseEnd - startTime`, which puts client-side queueing on
+ * the uphill leg where the send-time stamp already sits, and is readable
+ * cross-origin without `Timing-Allow-Origin`.
+ *
+ * Necessarily the PREVIOUS export's round trip: the current one has not
+ * finished. The first export therefore reports nothing and is corrected by
+ * `receipt - sent` alone, biased by one transit — see ADR-0008.
+ */
+class ExportRoundTrip {
+  /** Nanoseconds, or undefined until one export has completed. */
+  lastNanos: number | undefined;
+
+  constructor(otlpUrl: string) {
+    if (typeof PerformanceObserver !== "function") return;
+    new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) {
+        // A zero duration is a timing the browser withheld rather than a round
+        // trip that took no time.
+        if (entry.name !== otlpUrl || entry.duration <= 0) continue;
+        this.lastNanos = Math.round(entry.duration * 1e6);
+      }
+    }).observe({ type: "resource", buffered: true });
+  }
+}
+
+/**
  * Install the browser tracing pipeline.
  *
  * MUST be called before anything issues a request — the FetchInstrumentation
@@ -184,6 +255,35 @@ export function initTracing(options: TracingOptions): TracingHandle {
     throw new Error(`@weft/contract is invalid: ${contractErrors.join("; ")}`);
   }
 
+  // Watches export round trips so each export can tell the collector what the
+  // last one cost. See ExportRoundTrip.
+  const roundTrip = new ExportRoundTrip(options.otlpUrl);
+
+  const exporter = new OTLPTraceExporter({
+    url: options.otlpUrl,
+    // The send-time stamp that makes clock-skew correction possible (PRO-66).
+    // The browser clock belongs to the end user's device and is routinely
+    // wrong; the collector's is not. Pairing this with the collector's receipt
+    // time gives an offset per batch, which is what it corrects by.
+    //
+    // A function, not an object: `headers` is awaited inside the transport's
+    // `send()`, so this runs once per export and stamps the moment the batch
+    // actually leaves. A static value would be the moment `initTracing` ran and
+    // would drift further out with every subsequent batch — which is the
+    // failure the per-batch rule exists to avoid.
+    headers: async () => {
+      const headers: Record<string, string> = { "x-weft-sent-at": sentAtUnixNano() };
+      // Omitted rather than sent as 0 before the first export completes. A
+      // missing header leaves the collector on `receipt - sent`, which is
+      // merely biased; a zero would assert a round trip of nothing, which is a
+      // measurement claim that is false.
+      if (roundTrip.lastNanos !== undefined) {
+        headers["x-weft-rtt-ns"] = String(roundTrip.lastNanos);
+      }
+      return headers;
+    },
+  });
+
   const provider = new WebTracerProvider({
     resource: resourceFromAttributes({
       [ATTR_SERVICE_NAME]: options.serviceName,
@@ -195,12 +295,24 @@ export function initTracing(options: TracingOptions): TracingHandle {
       // processors above read spans to decide when an interaction has settled;
       // they must see the real span. Only what leaves the page is redacted, and
       // it is the last thing to touch a span. See redact.ts.
+      // The scheduled delay is a BACKSTOP, not the export cadence. Exports are
+      // driven by interactions settling (registered below); this timer only
+      // catches spans that never belonged to one.
+      //
+      // Raised from the 5 s default because a periodic timer that fires
+      // mid-interaction splits the trace across two batches, and clock-skew
+      // correction is per batch — so a split trace gets two different offsets
+      // and its own spans stop being comparable to each other (ADR-0008). The
+      // odds of the timer landing inside an interaction are roughly its
+      // duration over this period: ~32% at 5 s against a 1.6 s interaction,
+      // ~5% at 30 s. It cannot be driven to zero by making the number bigger,
+      // which is why the flush below exists and this is only a floor under it.
+      //
+      // 30 s matches the interaction duration cap, so nothing that is going to
+      // settle is left buffered longer than an interaction could legally last.
       new BatchSpanProcessor(
-        new RedactingSpanExporter(
-          new OTLPTraceExporter({ url: options.otlpUrl }),
-          contract,
-          options.onContractDrift,
-        ),
+        new RedactingSpanExporter(exporter, contract, options.onContractDrift),
+        { scheduledDelayMillis: 30_000 },
       ),
     ],
   });
@@ -215,6 +327,30 @@ export function initTracing(options: TracingOptions): TracingHandle {
   provider.register({
     contextManager: new ZoneContextManager(),
     propagator: new W3CTraceContextPropagator(),
+  });
+
+  // Export one interaction at a time (PRO-66, ADR-0008).
+  //
+  // The export unit is now the same as the unit of meaning. That is worth it on
+  // its own — a timer that cuts an interaction in half puts a partial trace on
+  // the wire for no reason — but the reason it landed here is clock skew. The
+  // collector computes one correction per batch, so two halves of one
+  // interaction arriving in different batches are corrected by different
+  // amounts, and spans from a single process stop being mutually comparable.
+  // Uncorrected data never had that problem: one wrong clock is at least a
+  // consistent one.
+  //
+  // Safe to flush from this callback because `finish()` ends the root BEFORE
+  // notifying listeners, and `end()` runs the whole span-processor chain
+  // synchronously — so the batch processor has already buffered the root by the
+  // time this runs. Flushing any earlier would export the children and leave
+  // the root for the next batch, which is the exact split this removes.
+  //
+  // Not awaited, and failures are the exporter's to report: an interaction
+  // ending is not a place to block, and this is a flush of a queue that will be
+  // retried anyway.
+  interactions.onInteractionEnd(() => {
+    void provider.forceFlush().catch(() => {});
   });
 
   registerInstrumentations({

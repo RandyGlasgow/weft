@@ -5,14 +5,100 @@ receivers:
         endpoint: 0.0.0.0:4317
       http:
         endpoint: 0.0.0.0:4318
+        # Carry request headers through to the processors. `resource/sent` reads
+        # the client's send-time off the request, and without this the header is
+        # dropped at the receiver and every batch looks unstamped.
+        include_metadata: true
         # The browser posts cross-origin. Without this, frontend spans
         # never arrive and the trace silently breaks in half.
         cors:
           allowed_origins:
             - "http://localhost:*"
+          # `x-weft-sent-at` is not a CORS-safelisted header, so adding it to the
+          # export makes the browser preflight. Unlisted here, the preflight
+          # fails and every browser span is lost — the same silent half-trace the
+          # origins list above exists to prevent.
+          allowed_headers:
+            - "Content-Type"
+            - "x-weft-sent-at"
+            - "x-weft-rtt-ns"
+          # Cache the preflight. Without this the browser re-asks on every
+          # export, and that round trip sits INSIDE the send-time/receipt-time
+          # window the offset is computed from — so an uncached preflight is
+          # measured as clock skew and corrected for. Self-inflicted error, and
+          # it was the largest single term before this line existed.
+          max_age: 7200
 
 processors:
   batch:
+
+  # --- clock-skew correction at ingest (PRO-66) ------------------------------
+  #
+  # Hand-written, unlike transform/contract below: this is not derived from the
+  # contract, and `make collector-sync` does not touch it.
+  #
+  # Two processors because one cannot do it. OTTL has no access to request
+  # metadata, so the send-time has to be lifted onto the data first; and the
+  # attributes processor cannot do arithmetic, so the correction has to be OTTL.
+  #
+  # `resource`, not `attributes`, and that is the whole design. A resource
+  # attribute is set once per ResourceSpans — per batch — so the OTTL block that
+  # reads it runs in `context: resource` and evaluates `Now()` exactly once for
+  # the batch. Lifting it onto spans instead would re-evaluate the receipt time
+  # per span, giving every span in one batch a slightly different offset: a
+  # non-rigid shift that could reorder two spans from the same process, which is
+  # a defect the harness would then report as an SDK bug.
+  resource/sent:
+    attributes:
+      - key: weft.clock.client_sent_unix_nano
+        from_context: metadata.x-weft-sent-at
+        action: insert
+      # The client's own measurement of a recent round trip to here. Absent on
+      # a client's very first export, which is why every use of it is guarded.
+      - key: weft.clock.client_rtt_ns
+        from_context: metadata.x-weft-rtt-ns
+        action: insert
+
+  transform/skew:
+    # A batch that arrives without a send-time is not an error — relay-go exports
+    # over gRPC and stamps nothing, and its spans must pass through untouched
+    # rather than fail the batch. Every statement is guarded, so `propagate` here
+    # means a real defect is loud rather than silent.
+    error_mode: propagate
+    trace_statements:
+      # Once per batch.
+      - context: resource
+        statements:
+          # offset = receipt - sent. Negative when the client clock runs fast.
+          #
+          # This absorbs one-way export latency as well as true skew. Writing
+          # the browser clock as collector-clock + S: sent = T_export + S and
+          # receipt = T_export + transit, so offset = transit - S and a
+          # corrected span lands at T_true + transit — LATE by the transit, not
+          # early. That is the unsafe direction for the ordering invariant,
+          # because a parent placed late can start after the child it caused.
+          #
+          # Measured here: OTLP round trip 7.8-11.9 ms, so transit is ~4-6 ms,
+          # against a true parent-to-child gap of the same order. The residual
+          # is why cross-process ordering is still reported rather than
+          # asserted — see harness/skew.test.mjs.
+          - set(resource.attributes["weft.clock.offset_ns"], UnixNano(Now()) - Int(resource.attributes["weft.clock.client_sent_unix_nano"])) where resource.attributes["weft.clock.client_sent_unix_nano"] != nil
+          # Take the transit back out. `receipt - sent` above is `transit - S`;
+          # subtracting the client's own half-round-trip leaves the skew itself,
+          # give or take how much this batch's uphill leg differed from the
+          # previous round trip's average. That residual is ~1-2 ms against the
+          # ~4-6 ms it replaces, which is the difference between an invariant
+          # that can be asserted and one that cannot.
+          #
+          # A separate statement rather than one long expression so that a batch
+          # with no round trip to report still gets the biased-but-correct
+          # offset above instead of no offset at all.
+          - set(resource.attributes["weft.clock.offset_ns"], Int(resource.attributes["weft.clock.offset_ns"]) - (Int(resource.attributes["weft.clock.client_rtt_ns"]) / 2)) where resource.attributes["weft.clock.offset_ns"] != nil and resource.attributes["weft.clock.client_rtt_ns"] != nil
+      # Then per span, using the offset the batch already fixed.
+      - context: span
+        statements:
+          - set(span.start_time_unix_nano, Int(span.start_time_unix_nano) + Int(resource.attributes["weft.clock.offset_ns"])) where resource.attributes["weft.clock.offset_ns"] != nil
+          - set(span.end_time_unix_nano, Int(span.end_time_unix_nano) + Int(resource.attributes["weft.clock.offset_ns"])) where resource.attributes["weft.clock.offset_ns"] != nil
 
   # >>> generated by scripts/gen-collector-config.mjs — do not edit by hand
   # Source: packages/contract/contract.json (version 1).
@@ -31,7 +117,7 @@ processors:
     trace_statements:
       - context: resource
         statements:
-          - keep_keys(attributes, ["deployment.environment.name", "service.name", "telemetry.sdk.language", "telemetry.sdk.name", "telemetry.sdk.version"])
+          - keep_keys(attributes, ["deployment.environment.name", "service.name", "telemetry.sdk.language", "telemetry.sdk.name", "telemetry.sdk.version", "weft.clock.offset_ns"])
       - context: span
         statements:
           - keep_keys(attributes, ["db.collection.name", "db.namespace", "db.operation.name", "db.system.name", "event_type", "exception.type", "http.request.method", "http.response.body.size", "http.response.status_code", "http.route", "network.protocol.version", "page.route", "pgx.rows_affected", "server.address", "server.port", "target_element", "url.scheme", "user.name", "weft.abandoned", "weft.exception.frames", "weft.interaction", "weft.interaction.unsettled", "weft.target_xpath", "weft.truncated"])
@@ -63,13 +149,25 @@ exporters:
   file/redacted:
     path: /sink/spans-redacted.jsonl
 
+  # The same spans AFTER clock-skew correction (PRO-66). A third file for the
+  # same reason there is a second: each layer has to be observable on its own or
+  # "the correction ran" is a claim with nothing behind it.
+  file/corrected:
+    path: /sink/spans-corrected.jsonl
+
 service:
   pipelines:
     # Human-facing path: contract-enforced, then batched into Jaeger. This is a
     # store, so it gets the redaction.
+    #
+    # Correction runs BEFORE the contract, and the order is load-bearing twice
+    # over: the contract's `keep_keys` deletes the raw send-time this reads, and
+    # correcting after storage is what PRO-66 refuses outright — a stored
+    # timestamp that needs fixing at read time means every query has to know
+    # about the fix forever.
     traces:
       receivers: [otlp]
-      processors: [transform/contract, batch]
+      processors: [resource/sent, transform/skew, transform/contract, batch]
       exporters: [otlp/jaeger]
 
     # Machine-facing path for the harness. No batch processor — batching adds
@@ -97,3 +195,16 @@ service:
       receivers: [otlp]
       processors: [transform/contract]
       exporters: [file/redacted]
+
+    # Skew correction, observable. Same spans as `traces/sink`, with client
+    # timestamps moved onto the collector's clock. The harness asserts
+    # cross-process ordering here and structure over there; comparing the two
+    # files is what shows the correction doing something rather than nothing.
+    #
+    # No `transform/contract`, for the reason `traces/sink` has none: this is a
+    # measurement instrument, and enforcing the contract here would let the
+    # collector cover for an SDK regression.
+    traces/sink-corrected:
+      receivers: [otlp]
+      processors: [resource/sent, transform/skew]
+      exporters: [file/corrected]

@@ -68,6 +68,47 @@ for, and installing one is the SDK deciding something that is the consumer's
 
 The clock-skew knob (`?skewMs=`) is fixture for the same reason.
 
+## Clock skew
+
+Two request headers on every export, and both are product rather than fixture —
+a real end user's device clock really is wrong, and this is the SDK's half of
+correcting it (PRO-66, ADR-0008).
+
+`x-weft-sent-at` is this client's clock at the moment the batch leaves, read
+from the same source OTel times spans with. `x-weft-rtt-ns` is the previous
+export's round trip, so ingest can subtract half of it and stop charging one-way
+network latency to the clock. Neither is configurable and neither carries
+anything about the user.
+
+The round trip is measured with a `PerformanceObserver` rather than by reading
+`performance.getEntriesByType("resource")`, which returns nothing on a page
+running this SDK: `@opentelemetry/instrumentation-fetch` clears the resource
+buffer once it has correlated a request. The observer is delivered entries as
+they are created and so sees them first.
+
+The correction itself happens at the collector and never here. This package
+reports two measurements; it does not adjust its own timestamps.
+
+## Export cadence
+
+Exports are driven by interactions settling, not by a timer. The batch
+processor's scheduled delay is raised to 30 s and acts as a backstop for spans
+that never belonged to an interaction.
+
+This falls out of the correction above. The collector computes one offset per
+batch, so an interaction split across two batches gets two different
+corrections and its own spans stop being mutually comparable — and under a timed
+cadence that split is the normal case, not a rare one: the interaction root is
+held open until its subtree goes quiet, so it always ends after its children and
+tends to land in the following batch.
+
+It is also the right unit on its own terms. An interaction-scoped tracer whose
+export boundary is a timer puts partial traces on the wire for no reason.
+
+Residuals: a backstop can always fire mid-interaction, so an interaction longer
+than 30 s still splits; and concurrent interactions share a flush, since a
+settle triggered by one exports whatever the other has buffered.
+
 ## Teardown
 
 Ending in-flight spans on teardown *is* product — a real user's page really does
