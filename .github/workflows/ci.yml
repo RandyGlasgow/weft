@@ -57,9 +57,20 @@ jobs:
       # on PATH to locate the store. `corepack enable` in this slot does not
       # survive setup-node swapping the Node install out from under its shims.
       - uses: pnpm/action-setup@v4
+      # 24, and it is a requirement rather than a preference. `make test` runs
+      # packages/contract/conformance.test.mjs, which imports `./src/conformance.ts`
+      # directly — no build step, no loader — so it needs Node's native TypeScript
+      # type-stripping, on by default from 22.18. On Node 20 the whole target dies
+      # with ERR_UNKNOWN_FILE_EXTENSION before a single assertion runs.
+      #
+      # Nothing in the repo declares this: there is no .nvmrc and no `engines`
+      # field, and the first CI run is what found it. Adding `engines` was
+      # considered and left alone — fixtures/web builds on node:20-alpine, where
+      # Vite compiles the TypeScript itself and the constraint does not apply, so
+      # a workspace-wide floor would be asserting something untrue of that image.
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
           cache: pnpm
 
       - uses: actions/setup-go@v5
@@ -95,9 +106,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
+      # Same 24 as `check`, for the same reason plus one of its own: the harness
+      # drives the gate on this Node, so it should be the Node the gate was
+      # developed and measured against.
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
