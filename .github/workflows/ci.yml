@@ -120,6 +120,14 @@ jobs:
       # two engines are several minutes of download for nothing.
       - run: pnpm --filter @weft/harness exec playwright install --with-deps chromium
 
+      # Before the stack, never by it. See the `sink` target for the whole story:
+      # the directory is gitignored, Docker would create it root-owned, and the
+      # collector runs as UID 10001 and exits 1 on `permission denied` before
+      # anything else starts. `make dev` depends on this target for the same
+      # reason; this job cannot use `make dev` because that runs in the
+      # foreground.
+      - run: make sink
+
       # --wait blocks until every service with a healthcheck is healthy. postgres
       # and web have one; relay-go cannot (see docker-compose.yml) and is polled
       # below.

@@ -1,13 +1,33 @@
-.PHONY: dev dev-fresh down logs test test-e2e lint layers tidy contract-sync collector-sync
+.PHONY: dev dev-fresh down logs sink test test-e2e lint layers tidy contract-sync collector-sync
 
 COMPOSE := docker compose -f infra/local-stack/docker-compose.yml
+SINK := infra/local-stack/sink
 
 # The repo root is not itself a Go module, and a workspace pattern has to
 # resolve inside one of the modules go.work lists — `go vet ./...` from here
 # fails no matter what is in the workspace. So iterate the modules.
 GO_MODULES := packages/go fixtures/relay-go
 
-dev:
+# The collector's span sink, created before the stack rather than by it.
+#
+# `infra/local-stack/sink/` is gitignored — it is run output, not source — so a
+# fresh clone does not have it, and Docker auto-creates a missing bind-mount
+# source directory **owned by root**. The collector image runs as UID 10001, which
+# then cannot open the file, and the container exits 1 during startup with
+# `open /sink/spans.jsonl: permission denied` before the stack is up at all.
+#
+# On Docker Desktop for macOS none of this happens: the file-sharing layer maps
+# ownership permissively and the bind mount is writable whatever the UID. So this
+# is invisible on a Mac and fatal on Linux — it took the first CI run to find it,
+# and it would have hit the first Linux developer just as hard.
+#
+# 777 rather than a matching chown: the container's UID is the image's business
+# and hardcoding 10001 here would rot the day that image changes. This is an
+# ephemeral, gitignored scratch directory for test output.
+sink:
+	@mkdir -p $(SINK) && chmod 777 $(SINK)
+
+dev: sink
 	$(COMPOSE) up --build
 
 # `dev` on a stack that was only stopped — Ctrl-C, a reboot, a killed terminal —
